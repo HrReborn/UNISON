@@ -27,7 +27,12 @@ Desktop.ini
 .vscode/settings.json
 *.log
 
-# Temporary runtime uploads/exports
+# Temporary runtime uploads/exports & local SQLite persistence data
 tmp/
 temp/
 *.tmp
+demo/data/
+data/
+*.db
+*.db-journal
+*.sqlite3

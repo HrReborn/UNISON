@@ -363,6 +363,7 @@ def extract_parts_from_pdf(
     filename: Optional[str] = None,
     rotation: int = 0,
     crop_bbox_norm: Optional[List[float]] = None,
+    page_index: int = 0,
 ) -> Dict[str, Any]:
     """
     Extract 2D CAD single parts (outer contour + inner holes) and metadata from a vector PDF page.
@@ -371,7 +372,9 @@ def extract_parts_from_pdf(
     """
     fname = filename or os.path.basename(pdf_path)
     doc = pymupdf.open(pdf_path)
-    page = doc[0]
+    page_count = len(doc)
+    p_idx = max(0, min(page_index, page_count - 1))
+    page = doc[p_idx]
     if rotation:
         page.set_rotation((page.rotation + rotation) % 360)
 
@@ -845,6 +848,8 @@ def extract_parts_from_pdf(
     doc.close()
     return {
         "filename": fname,
+        "page_count": page_count,
+        "page_index": p_idx,
         "page_width_pt": round(pw, 2),
         "page_height_pt": round(ph, 2),
         "detected_scale_label": scale_label,
@@ -852,9 +857,10 @@ def extract_parts_from_pdf(
     }
 
 
-def render_pdf_page_png(pdf_path: str, rotation: int = 0, dpi: int = 160) -> bytes:
+def render_pdf_page_png(pdf_path: str, rotation: int = 0, dpi: int = 160, page_index: int = 0) -> bytes:
     doc = pymupdf.open(pdf_path)
-    page = doc[0]
+    p_idx = max(0, min(page_index, len(doc) - 1))
+    page = doc[p_idx]
     if rotation:
         page.set_rotation((page.rotation + rotation) % 360)
     pix = page.get_pixmap(dpi=dpi, alpha=False)

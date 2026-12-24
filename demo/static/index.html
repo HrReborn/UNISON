@@ -3,86 +3,158 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>智能识图与自动排版工作台 (Demo)</title>
+  <title>UNISON 智能识图 · 自动套料 · 报价合同一体化系统</title>
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
-  <!-- Top Header Bar (styled after reference video) -->
-  <header class="topbar">
+  <!-- ==================== TOP NAVIGATION BAR ==================== -->
+  <header class="topbar no-print">
     <div class="brand">
-      <span class="brand-logo">CAD</span>
-      <span class="brand-title">智能识图 · 零件确认 · 自动套料工作台</span>
-      <span class="brand-tag">快速验证 Demo</span>
+      <span class="brand-logo">UNISON</span>
+      <span class="brand-title">智能识图与报价合同系统</span>
     </div>
 
     <nav class="step-tabs">
       <button class="step-tab active" data-step="1" id="tabStep1">
         <span class="step-num">1</span>
-        <span>PDF 图纸导入</span>
+        <span>多格式图纸导入</span>
+        <span class="tab-badge" id="badgeFileCount">0</span>
       </button>
       <span class="step-arrow">→</span>
       <button class="step-tab" data-step="2" id="tabStep2" disabled>
         <span class="step-num">2</span>
-        <span>CAD 单个零件提取与人工确认</span>
+        <span>CAD零件核对</span>
         <span class="tab-badge" id="badgeConfirmCount">0/0</span>
       </button>
       <span class="step-arrow">→</span>
       <button class="step-tab" data-step="3" id="tabStep3" disabled>
         <span class="step-num">3</span>
-        <span>自动排版与人工修正</span>
+        <span>自动排版与修正</span>
         <span class="tab-badge" id="badgeNestSummary">未排版</span>
+      </button>
+      <span class="step-arrow">→</span>
+      <button class="step-tab" data-step="4" id="tabStep4">
+        <span class="step-num">4</span>
+        <span>报价单与模板</span>
+      </button>
+      <span class="step-arrow">→</span>
+      <button class="step-tab" data-step="5" id="tabStep5">
+        <span class="step-num">5</span>
+        <span>合同转换与归档</span>
       </button>
     </nav>
 
     <div class="topbar-actions">
-      <span class="current-file-pill" id="currentFilePill" hidden></span>
+      <button class="btn btn-xs btn-outline" id="btnSaveTaskTop" title="保存当前识图与排版任务进度">💾 保存任务</button>
+      <button class="btn btn-xs btn-outline" id="btnOpenSettings" title="DWG转换器与系统配置">⚙ 设置</button>
     </div>
   </header>
 
-  <!-- Toast notification -->
-  <div id="toastContainer" class="toast-container"></div>
+  <div id="toastContainer" class="toast-container no-print"></div>
 
-  <!-- ==================== STEP 1: SINGLE PDF IMPORT ==================== -->
+  <!-- ==================== STEP 1: BATCH MULTI-FORMAT IMPORT & TASK HISTORY ==================== -->
   <main class="view-panel active" id="viewStep1">
-    <div class="import-container">
-      <div class="import-card">
-        <h2>新建出图与套料验证任务（单 PDF 导入）</h2>
-        <p class="subtitle">导入客户 PDF 矢量图纸 → 自动提取 CAD 单个零件轮廓与内孔 → 双屏人工核对修正 → 自动钢板排版与人工拖拽微调</p>
-
-        <div class="dropzone" id="pdfDropzone">
-          <input type="file" id="pdfFileInput" accept=".pdf,application/pdf" hidden />
-          <div class="dropzone-icon">📄</div>
-          <div class="dropzone-title">拖入单个 PDF 图纸，或 <span class="link-accent">点击选择文件</span></div>
-          <div class="dropzone-hint">支持 CAD 导出的矢量 PDF 单件图、多零件割板图、多视图工程图</div>
+    <div class="step1-layout">
+      <!-- Left: Historical Tasks Sidebar (matches reference video 00:00-00:03!) -->
+      <aside class="sidebar-left">
+        <div class="panel-header">
+          <h3>历史出图任务</h3>
+          <button class="btn btn-xs btn-primary-red" id="btnNewBlankTask">＋新建任务</button>
         </div>
+        <div class="search-box-wrap">
+          <input type="text" id="inpTaskSearch" placeholder="按任务名称 / 单号 / 客户检索..." />
+        </div>
+        <div class="part-list" id="historyTaskList">
+          <div class="empty-hint">暂无保存的历史任务</div>
+        </div>
+      </aside>
 
-        <div class="sample-section">
-          <div class="sample-header">
-            <span class="sample-title">📂 本地《图纸》目录样本 — 一键载入验证</span>
-            <span class="sample-note">点击任意图纸直接开始提取 CAD 单个零件图</span>
+      <!-- Main Batch Upload & Sample Workspace -->
+      <section class="step1-main">
+        <div class="import-card-wide">
+          <div class="task-meta-bar">
+            <div class="task-meta-fields">
+              <div class="inline-field">
+                <label>当前任务名称</label>
+                <input type="text" id="inpTaskTitle" placeholder="例如：2026-12 苏州电机定子割板订单" />
+              </div>
+              <div class="inline-field">
+                <label>客户单位</label>
+                <input type="text" id="inpTaskCustomer" placeholder="选填，将自动带入报价单与合同" />
+              </div>
+            </div>
+            <div class="task-meta-btns">
+              <button class="btn btn-primary-red" id="btnGoStep2FromQueue" disabled>
+                进入双屏零件核对 (<span id="queuePartCountLabel">0</span> 个零件) →
+              </button>
+            </div>
           </div>
-          <div class="sample-grid" id="sampleListGrid">
-            <div class="loading-placeholder">正在读取样本列表...</div>
+
+          <!-- Drag & Drop Multi-file Dropzone -->
+          <div class="dropzone" id="batchDropzone">
+            <input type="file" id="batchFileInput" accept=".pdf,.dxf,.dwg,.png,.jpg,.jpeg,.bmp,.webp,.zip" multiple hidden />
+            <div class="dropzone-icon">📂</div>
+            <div class="dropzone-title">拖入多个图纸文件，或 <span class="link-accent">点击批量选择文件</span></div>
+            <div class="dropzone-hint">全面支持：<strong>PDF</strong>（单页/多页矢量与扫描件）、<strong>CAD (DXF / DWG)</strong>、<strong>图片 (PNG / JPG)</strong>、<strong>ZIP 压缩包</strong> 混合批量导入</div>
+          </div>
+
+          <!-- Current Task Uploaded Files Table (matches video 00:01-00:03!) -->
+          <div class="uploaded-queue-box" id="uploadedQueueBox" hidden>
+            <div class="section-title">
+              <span>当前任务已导入图纸队列 (<span id="uploadedFilesCount">0</span> 份)</span>
+              <button class="btn-link" id="btnClearSessionFiles">清空当前队列</button>
+            </div>
+            <table class="data-table compact">
+              <thead>
+                <tr>
+                  <th style="width:70px">格式</th>
+                  <th>图纸文件名</th>
+                  <th style="width:180px">识别比例 / 模式</th>
+                  <th style="width:200px">解析状态</th>
+                  <th style="width:90px">提取零件</th>
+                  <th style="width:90px">操作</th>
+                </tr>
+              </thead>
+              <tbody id="uploadedQueueTbody"></tbody>
+            </table>
+          </div>
+
+          <!-- Local Sample Files Multi-Select Quick Loader -->
+          <div class="sample-section">
+            <div class="sample-header">
+              <div>
+                <span class="sample-title">📐 本地《图纸》目录样本库（支持多选批量载入）</span>
+                <span class="sample-note" id="dwgConverterStatusNote"></span>
+              </div>
+              <div class="toolbar-btns">
+                <button class="btn btn-xs btn-outline" id="btnSelectAllPdfSamples">全选 PDF</button>
+                <button class="btn btn-xs btn-primary-red" id="btnLoadSelectedSamples">批量载入勾选样本</button>
+              </div>
+            </div>
+            <div class="sample-grid" id="sampleListGrid"></div>
           </div>
         </div>
-      </div>
+      </section>
     </div>
   </main>
 
   <!-- ==================== STEP 2: DUAL-SCREEN CAD PART CONFIRM & MANUAL EDIT ==================== -->
   <main class="view-panel" id="viewStep2">
     <div class="workbench-3col">
-      <!-- Left Sidebar: Extracted Parts List -->
+      <!-- Left Sidebar: Extracted Parts List Grouped/Linked across Batch Files -->
       <aside class="sidebar-left">
         <div class="panel-header">
           <div>
             <h3>识别零件列表</h3>
             <span class="sub-caption" id="scaleInfoText">识别比例: --</span>
           </div>
-          <button class="btn btn-xs btn-outline" id="btnNewParamPart" title="手动添加标准矩形或圆环零件">+ 新建</button>
+          <button class="btn btn-xs btn-outline" id="btnNewParamPart" title="手动添加标准矩形或圆环零件">＋新建</button>
         </div>
 
         <div class="left-tool-tip">
+          <div class="form-row" style="margin-bottom:6px">
+            <select id="selActiveSourceFile" title="切换左屏显示的原始图纸"></select>
+          </div>
           <button class="btn btn-sm btn-block btn-secondary" id="btnToggleBoxExtract">
             ✂️ 在左图框选区域提取零件
           </button>
@@ -97,39 +169,37 @@
         </div>
       </aside>
 
-      <!-- Center Dual-Screen: Left Original PDF | Right CAD Single Part -->
+      <!-- Center Dual-Screen: Left Original Drawing | Right CAD Single Part -->
       <section class="dual-viewer">
-        <!-- Left Screen: Original PDF -->
         <div class="viewer-pane pdf-pane">
           <div class="pane-toolbar">
-            <span class="pane-badge pdf-badge">PDF 原始图纸</span>
+            <span class="pane-badge pdf-badge" id="leftSourceFileBadge">原始图纸</span>
             <div class="toolbar-btns">
-              <button class="tool-btn" id="btnPdfRotate" title="图纸顺时针旋转90°并重新对齐">↻ 旋转90°</button>
-              <button class="tool-btn" id="btnPdfFit" title="适应窗口">适应</button>
-              <button class="tool-btn" id="btnPdfZoomIn" title="放大">＋</button>
-              <button class="tool-btn" id="btnPdfZoomOut" title="缩小">－</button>
+              <button class="tool-btn" id="btnPdfRotate" title="当前图纸顺时针旋转90°并重提零件">↻ 旋转90°</button>
+              <button class="tool-btn" id="btnPdfFit">适应</button>
+              <button class="tool-btn" id="btnPdfZoomIn">＋</button>
+              <button class="tool-btn" id="btnPdfZoomOut">－</button>
             </div>
           </div>
           <div class="canvas-wrap" id="pdfCanvasWrap">
             <canvas id="pdfCanvas"></canvas>
             <div class="crop-hint-banner" id="cropHintBanner" hidden>
-              正在框选提取模式：请在图纸上按住鼠标左键拖拽框选单个零件视图（按 ESC 取消）
+              正在框选提取模式：请在左图按住鼠标左键拖拽框选目标零件区域（按 ESC 取消）
             </div>
           </div>
         </div>
 
-        <!-- Right Screen: Single-Part CAD View -->
         <div class="viewer-pane cad-pane">
           <div class="pane-toolbar dark">
             <span class="pane-badge cad-badge">CAD 单个零件图 (mm)</span>
             <div class="toolbar-btns">
-              <label class="chk-inline"><input type="checkbox" id="chkShowCadDims" checked /> 尺寸标注</label>
-              <button class="tool-btn dark" id="btnPartRot90" title="将CAD零件逆时针旋转90°">↻ 旋转90°</button>
-              <button class="tool-btn dark" id="btnPartFlipH" title="水平镜像翻转">⇄ 镜像</button>
-              <button class="tool-btn dark" id="btnAddCircleHole" title="手动添加圆孔">＋圆孔</button>
-              <button class="tool-btn dark danger" id="btnDeleteSelectedHole" title="删除在画布中点击选中的内孔" disabled>🗑 删内孔</button>
+              <label class="chk-inline"><input type="checkbox" id="chkShowCadDims" checked /> 标注</label>
+              <button class="tool-btn dark" id="btnPartRot90">↻ 90°</button>
+              <button class="tool-btn dark" id="btnPartFlipH">⇄ 镜像</button>
+              <button class="tool-btn dark" id="btnAddCircleHole">＋圆孔</button>
+              <button class="tool-btn dark danger" id="btnDeleteSelectedHole" disabled>🗑 删孔</button>
               <button class="tool-btn dark" id="btnCadFit">适应</button>
-              <button class="tool-btn dark accent" id="btnExportPartDxf" title="导出1:1单件DXF文件">📥 导出DXF</button>
+              <button class="tool-btn dark accent" id="btnExportPartDxf">📥 单件DXF</button>
             </div>
           </div>
           <div class="canvas-wrap dark-bg" id="cadCanvasWrap">
@@ -147,11 +217,10 @@
         </div>
 
         <div class="inspector-scroll" id="partInspectorBody">
-          <!-- Basic Process Attributes -->
           <div class="form-section">
             <div class="section-title">1. 基础工艺参数</div>
             <div class="form-row">
-              <label>零件名称</label>
+              <label>零件名称 / 图号</label>
               <input type="text" id="inpPartName" />
             </div>
             <div class="form-grid-2">
@@ -165,6 +234,7 @@
                   <option value="Q355D"></option>
                   <option value="Q355NB"></option>
                   <option value="304"></option>
+                  <option value="316L"></option>
                   <option value="45#"></option>
                 </datalist>
               </div>
@@ -175,19 +245,18 @@
             </div>
             <div class="form-grid-2">
               <div class="form-row">
-                <label>排版数量 (件)</label>
-                <input type="number" id="inpPartQty" step="1" min="1" max="5000" />
+                <label>需求数量 (件)</label>
+                <input type="number" id="inpPartQty" step="1" min="1" max="10000" />
               </div>
               <div class="form-row chk-align">
                 <label class="chk-label">
                   <input type="checkbox" id="chkIncludeNesting" checked />
-                  列入自动排版
+                  列入排版与报价
                 </label>
               </div>
             </div>
           </div>
 
-          <!-- Dimension / Scale Calibration -->
           <div class="form-section">
             <div class="section-title">
               <span>2. 外形尺寸校准 (人工修正)</span>
@@ -216,7 +285,6 @@
             </button>
           </div>
 
-          <!-- Inner Holes List & Manual Hole Correction -->
           <div class="form-section">
             <div class="section-title">
               <span>3. 内孔核对 (<span id="holeCountLabel">0</span> 个)</span>
@@ -225,7 +293,6 @@
             <div class="hole-list" id="holeListContainer"></div>
           </div>
 
-          <!-- Calculated Geometry Summary -->
           <div class="form-section metrics-card">
             <div class="section-title">4. 几何与重量核算</div>
             <div class="metric-grid">
@@ -250,17 +317,16 @@
         </div>
 
         <div class="inspector-footer">
-          <button class="btn btn-outline" id="btnIgnorePart" title="非切割零件或多余视图可设为忽略">忽略此项</button>
+          <button class="btn btn-outline" id="btnIgnorePart">忽略此项</button>
           <button class="btn btn-primary-red flex-1" id="btnConfirmCurPart">✓ 确认零件 (下一张)</button>
         </div>
       </aside>
     </div>
   </main>
 
-  <!-- ==================== STEP 3: AUTO-NESTING & MANUAL ADJUSTMENT ==================== -->
+  <!-- ==================== STEP 3: AUTO-NESTING & MANUAL ADJUSTMENT + EXCEL EXPORT ==================== -->
   <main class="view-panel" id="viewStep3">
     <div class="workbench-3col nesting-layout">
-      <!-- Left Sidebar: Sheet Parameters & Multi-Sheet Switcher -->
       <aside class="sidebar-left">
         <div class="panel-header">
           <h3>钢板参数与板材列表</h3>
@@ -308,18 +374,16 @@
                 <option value="0">禁止旋转 (保持 0°)</option>
               </select>
             </div>
-            <button class="btn btn-primary-red btn-block" id="btnRunAutoNest">
+            <button class="btn btn-outline btn-block" id="btnRunAutoNest">
               ⚡ 重新自动排版
             </button>
           </div>
 
-          <!-- Material/Thickness Group Selector -->
           <div class="form-section">
             <div class="section-title">材质/板厚分组</div>
             <div class="group-tabs" id="nestGroupTabs"></div>
           </div>
 
-          <!-- Sheets List -->
           <div class="form-section">
             <div class="section-title">
               <span>排料钢板列表</span>
@@ -328,7 +392,6 @@
             <div class="sheet-list" id="nestSheetList"></div>
           </div>
 
-          <!-- Manual Part Palette to insert onto active sheet -->
           <div class="form-section">
             <div class="section-title">手动补放零件到当前板</div>
             <div class="palette-list" id="nestPartPalette"></div>
@@ -336,7 +399,6 @@
         </div>
       </aside>
 
-      <!-- Center Interactive Nesting Canvas -->
       <section class="nesting-center">
         <div class="pane-toolbar dark">
           <div class="toolbar-left-group">
@@ -344,34 +406,32 @@
             <span class="collision-badge ok" id="collisionStatusBadge">✓ 间距合规 · 无碰撞</span>
           </div>
           <div class="toolbar-btns">
-            <button class="tool-btn dark" id="btnNestUndo" title="撤销上一步人工调整 (Ctrl+Z)" disabled>↶ 撤销</button>
-            <button class="tool-btn dark" id="btnNestRotLeft90" title="选中零件逆时针转90°">↺ -90°</button>
-            <button class="tool-btn dark" id="btnNestRotRight90" title="选中零件顺时针转90°">↻ +90°</button>
-            <button class="tool-btn dark" id="btnNestRot15" title="微调旋转 +15°">↻ +15°</button>
-            <button class="tool-btn dark accent" id="btnNestSnapBL" title="保持无碰撞前提下向左、向下紧凑贴合">🧲 紧凑贴合</button>
-            <button class="tool-btn dark" id="btnNestDuplicate" title="复制选中零件">📋 复制</button>
-            <button class="tool-btn dark danger" id="btnNestDeletePl" title="从当前钢板移除选中零件 (Delete)">🗑 删除</button>
+            <button class="tool-btn dark" id="btnNestUndo" disabled>↶ 撤销</button>
+            <button class="tool-btn dark" id="btnNestRotLeft90">↺ -90°</button>
+            <button class="tool-btn dark" id="btnNestRotRight90">↻ +90°</button>
+            <button class="tool-btn dark" id="btnNestRot15">↻ +15°</button>
+            <button class="tool-btn dark accent" id="btnNestSnapBL">🧲 紧凑贴合</button>
+            <button class="tool-btn dark" id="btnNestDuplicate">📋 复制</button>
+            <button class="tool-btn dark danger" id="btnNestDeletePl">🗑 删除</button>
             <button class="tool-btn dark" id="btnNestFit">适应整板</button>
           </div>
         </div>
 
         <div class="canvas-wrap dark-bg" id="nestCanvasWrap">
           <canvas id="nestCanvas"></canvas>
-          <div class="cad-hud" id="nestHudInfo">提示：鼠标左键点选拖拽零件移动，拖动零件上方圆柄任意角度旋转，滚轮缩放，右键/空白处拖拽平移画布</div>
+          <div class="cad-hud" id="nestHudInfo">提示：左键点选拖拽零件移动，拖动上方圆柄任意角度旋转，滚轮缩放，右键/空白处平移</div>
         </div>
       </section>
 
-      <!-- Right Sidebar: Selected Placement Fine-Tune & Nesting Data Export -->
       <aside class="sidebar-right">
         <div class="panel-header">
-          <h3>排版数据与人工微调</h3>
+          <h3>排版数据导出与转报价</h3>
         </div>
 
         <div class="inspector-scroll">
-          <!-- Selected Placement Precise Coordinate Editor -->
           <div class="form-section">
             <div class="section-title">当前选中零件微调</div>
-            <div id="selectedPlacementEmpty" class="empty-hint">在画布中点击任意零件可精确修改坐标与角度，或直接鼠标拖拽移动/旋转</div>
+            <div id="selectedPlacementEmpty" class="empty-hint">点击画布中任意零件可精确修改坐标与角度，或直接鼠标拖拽移动/旋转</div>
             <div id="selectedPlacementForm" hidden>
               <div class="sel-part-title" id="selPlPartName">--</div>
               <div class="form-grid-3">
@@ -391,9 +451,8 @@
             </div>
           </div>
 
-          <!-- Sheet & Batch Utilization KPIs -->
           <div class="form-section metrics-card">
-            <div class="section-title">当前板 / 整批汇总数据</div>
+            <div class="section-title">当前分组汇总数据</div>
             <div class="util-bar-wrap">
               <div class="util-bar-head">
                 <span>当前钢板利用率</span>
@@ -404,7 +463,7 @@
 
             <div class="metric-grid">
               <div class="metric-item">
-                <span class="m-label">整批平均利用率</span>
+                <span class="m-label">本批平均利用率</span>
                 <span class="m-val highlight" id="kpiTotalUtil">--</span>
               </div>
               <div class="metric-item">
@@ -438,7 +497,6 @@
             </div>
           </div>
 
-          <!-- Parts Breakdown on Active Group -->
           <div class="form-section">
             <div class="section-title">已排数量核对明细</div>
             <div class="qty-check-list" id="nestQtyCheckList"></div>
@@ -446,19 +504,463 @@
         </div>
 
         <div class="inspector-footer col">
-          <button class="btn btn-primary-red btn-block" id="btnExportSheetDxf">
-            📥 导出整板排版 DXF (含人工修正)
+          <button class="btn btn-primary-red btn-block" id="btnAutoImportToQuote">
+            💰 数据自动导入报价模板生成报价单 →
           </button>
-          <button class="btn btn-outline btn-block" id="btnExportCsv">
-            📊 导出排版数据表格 (Excel CSV)
+          <div class="form-grid-2">
+            <button class="btn btn-outline btn-sm" id="btnExportNestingXlsx">📊 导出 Excel (.xlsx)</button>
+            <button class="btn btn-outline btn-sm" id="btnExportSheetDxf">📥 导出整板 DXF</button>
+          </div>
+        </div>
+      </aside>
+    </div>
+  </main>
+
+  <!-- ==================== STEP 4: QUOTATION TEMPLATES, HISTORY & EQUIPMENT CONFIG ==================== -->
+  <main class="view-panel" id="viewStep4">
+    <div class="workbench-3col commercial-layout">
+      <!-- Left: Historical Quotations Search & List -->
+      <aside class="sidebar-left no-print">
+        <div class="panel-header">
+          <h3>历史报价单库</h3>
+          <button class="btn btn-xs btn-outline" id="btnNewBlankQuote">＋空白报价</button>
+        </div>
+        <div class="search-box-wrap">
+          <input type="text" id="inpQuoteSearch" placeholder="按单号 / 客户 / 项目 / 零件搜索..." />
+        </div>
+        <div class="part-list" id="quoteHistoryList"></div>
+      </aside>
+
+      <!-- Center: WYSIWYG A4 Quotation Sheet (Editable Inline + Print Ready!) -->
+      <section class="doc-Stage">
+        <div class="doc-action-bar no-print">
+          <div class="toolbar-left-group">
+            <span class="pane-badge pdf-badge" id="quoteActiveNoBadge">新建报价单</span>
+            <span class="status-pill confirmed" id="quoteActiveStatusBadge">已保存</span>
+          </div>
+          <div class="toolbar-btns">
+            <button class="btn btn-xs btn-outline" id="btnAddQuoteRow">＋新增明细行</button>
+            <button class="btn btn-xs btn-outline" id="btnDuplicateQuote">📋 复制为新报价单</button>
+            <button class="btn btn-xs btn-outline" id="btnSaveQuote">💾 保存报价单</button>
+            <button class="btn btn-xs btn-outline" id="btnExportQuoteXlsx">📊 导出 Excel (.xlsx)</button>
+            <button class="btn btn-xs btn-outline" id="btnPrintQuote">🖨 打印 / 导出PDF</button>
+            <button class="btn btn-xs btn-primary-red" id="btnConvertToContract">📄 一键转为同格式合同 →</button>
+          </div>
+        </div>
+
+        <div class="doc-scroll">
+          <div class="a4-paper" id="quotePaperSheet">
+            <div class="doc-title-block">
+              <div class="doc-company-head" id="qSupCompanyTitle">优尼森精密制造科技有限公司</div>
+              <div class="doc-main-title">产 品 报 价 单</div>
+            </div>
+
+            <div class="doc-meta-grid">
+              <div><label>客户名称（需方）：</label><input type="text" id="qCustomerName" class="doc-inline-inp" placeholder="输入客户公司名称" /></div>
+              <div><label>报价单号：</label><input type="text" id="qQuoteNo" class="doc-inline-inp" readonly /></div>
+              <div><label>联系人 / 电话：</label>
+                <span class="dual-inp">
+                  <input type="text" id="qCustomerContact" class="doc-inline-inp" placeholder="联系人" />
+                  <input type="text" id="qCustomerPhone" class="doc-inline-inp" placeholder="联系电话" />
+                </span>
+              </div>
+              <div><label>报价日期：</label><input type="date" id="qQuoteDate" class="doc-inline-inp" /></div>
+              <div><label>项目名称：</label><input type="text" id="qProjectName" class="doc-inline-inp" placeholder="项目/订单名称" /></div>
+              <div><label>有效期至：</label><input type="date" id="qValidUntil" class="doc-inline-inp" /></div>
+            </div>
+
+            <!-- UNIFIED 10-COLUMN COMMERCIAL TABLE (100% IDENTICAL STRUCTURE WITH CONTRACT) -->
+            <table class="commercial-table" id="quoteItemsTable">
+              <thead>
+                <tr>
+                  <th style="width:42px">序号</th>
+                  <th>零件 / 项目名称</th>
+                  <th style="width:130px">规格尺寸 (mm)</th>
+                  <th style="width:72px">材质</th>
+                  <th style="width:46px">单位</th>
+                  <th style="width:64px">数量</th>
+                  <th style="width:74px">单重(kg)</th>
+                  <th style="width:92px">含税单价(元)</th>
+                  <th style="width:98px">含税金额(元)</th>
+                  <th style="width:125px">工艺 / 备注</th>
+                  <th class="no-print" style="width:34px">删</th>
+                </tr>
+              </thead>
+              <tbody id="quoteItemsTbody"></tbody>
+              <tfoot>
+                <tr class="sub-row">
+                  <td colspan="8" class="text-right"><strong>加工零件明细小计：</strong></td>
+                  <td class="text-right"><strong id="qSubtotalParts">0.00</strong></td>
+                  <td colspan="2">含 <span id="qTaxRateLabel">13</span>% 增值税</td>
+                </tr>
+              </tfoot>
+            </table>
+
+            <!-- CONFIGURABLE EQUIPMENT LIST SECTION -->
+            <div class="equip-doc-block" id="quoteEquipBlock">
+              <div class="equip-doc-header">
+                <strong id="qEquipSectionTitle">配套加工与质检设备配置清单</strong>
+                <span class="no-print">
+                  <button class="btn-link" id="btnOpenEquipModalFromQuote">⚙ 按要求配置设备清单</button>
+                </span>
+              </div>
+              <table class="commercial-table equip-subtable">
+                <thead>
+                  <tr>
+                    <th style="width:42px">序号</th>
+                    <th style="width:170px">设备名称</th>
+                    <th style="width:120px">型号</th>
+                    <th style="width:110px">类别</th>
+                    <th style="width:46px">单位</th>
+                    <th style="width:58px">数量</th>
+                    <th>规格参数 / 加工能力</th>
+                    <th style="width:86px">单价(元)</th>
+                    <th style="width:92px">金额(元)</th>
+                  </tr>
+                </thead>
+                <tbody id="quoteEquipTbody"></tbody>
+              </table>
+            </div>
+
+            <!-- Grand Total Block -->
+            <table class="commercial-table total-summary-table">
+              <tbody>
+                <tr class="no-print-when-zero" id="qFreightRow">
+                  <td style="width:65%" class="text-right">
+                    运杂费(元)：<input type="number" id="qFreightInp" class="mini-num-inp" step="10" value="0" />
+                    &nbsp;&nbsp;优惠减免(元)：<input type="number" id="qDiscountInp" class="mini-num-inp" step="10" value="0" />
+                    &nbsp;&nbsp;税率(%)：<input type="number" id="qTaxRateInp" class="mini-num-inp" step="1" value="13" style="width:52px" />
+                  </td>
+                  <td class="text-right">附加合计：<strong id="qExtraDiff">0.00</strong> 元</td>
+                </tr>
+                <tr class="grand-total-row">
+                  <td><strong>价税合计（人民币大写）：</strong><span class="rmb-upper" id="qTotalCn">零元整</span></td>
+                  <td class="text-right"><strong>小写合计：</strong><span class="rmb-num" id="qTotalNum">¥0.00</span></td>
+                </tr>
+              </tbody>
+            </table>
+
+            <div class="doc-terms-block">
+              <div class="terms-head">报价说明与商务条款：</div>
+              <textarea id="qTermsTextarea" rows="3" class="doc-textarea"></textarea>
+            </div>
+
+            <div class="doc-sign-grid">
+              <div class="sign-box">
+                <div><strong>供方（盖章）：</strong><span id="qSignSupName">--</span></div>
+                <div>联系人：<span id="qSignSupContact">--</span> &nbsp; 电话：<span id="qSignSupPhone">--</span></div>
+                <div>地址：<span id="qSignSupAddr">--</span></div>
+              </div>
+              <div class="sign-box">
+                <div><strong>需方确认（签字/盖章）：</strong><span id="qSignCusName">--</span></div>
+                <div>确认人：__________________</div>
+                <div>确认日期：______ 年 ____ 月 ____ 日</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right: Quote Template Selector & Equipment Quick Config -->
+      <aside class="sidebar-right no-print">
+        <div class="panel-header">
+          <h3>报价模板与设备配置</h3>
+        </div>
+        <div class="inspector-scroll">
+          <div class="form-section">
+            <div class="section-title">
+              <span>1. 报价单模板选择</span>
+              <button class="btn-link" id="btnOpenTemplateModal">管理/编辑模板</button>
+            </div>
+            <div class="form-row">
+              <select id="selQuoteTemplate"></select>
+            </div>
+            <button class="btn btn-sm btn-outline btn-block" id="btnReapplyTemplatePricing">
+              按所选模板重新核算当前报价单
+            </button>
+          </div>
+
+          <div class="form-section">
+            <div class="section-title">
+              <span>2. 设备清单按要求配置</span>
+              <button class="btn-link" id="btnOpenEquipModal">自定义配置</button>
+            </div>
+            <div class="form-row">
+              <label>快捷套用设备预设方案</label>
+              <select id="selEquipPreset"></select>
+            </div>
+            <div class="form-row">
+              <label class="chk-label">
+                <input type="checkbox" id="chkQuoteEquipInTotal" />
+                设备金额计入报价/合同总价
+              </label>
+            </div>
+            <button class="btn btn-sm btn-outline btn-block" id="btnApplyEquipPresetToQuote">
+              套用所选设备预设到当前单据
+            </button>
+          </div>
+
+          <div class="form-section">
+            <div class="section-title">3. 供方抬头信息微调</div>
+            <div class="form-row">
+              <label>供方单位名称</label>
+              <input type="text" id="inpQSupName" />
+            </div>
+            <div class="form-grid-2">
+              <div class="form-row">
+                <label>经办联系人</label>
+                <input type="text" id="inpQSupContact" />
+              </div>
+              <div class="form-row">
+                <label>联系电话</label>
+                <input type="text" id="inpQSupPhone" />
+              </div>
+            </div>
+            <div class="form-row">
+              <label>供方地址</label>
+              <input type="text" id="inpQSupAddr" />
+            </div>
+            <div class="form-row">
+              <label>报价单状态</label>
+              <select id="selQuoteStatus">
+                <option value="已保存">已保存</option>
+                <option value="已发送客户">已发送客户</option>
+                <option value="已转合同">已转合同</option>
+                <option value="历史归档">历史归档</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="form-section metrics-card" id="quoteNestingSnapCard">
+            <div class="section-title">关联排版耗材快照</div>
+            <div class="sub-caption" id="quoteNestSnapText">尚未关联套料排版快照</div>
+          </div>
+        </div>
+
+        <div class="inspector-footer col">
+          <button class="btn btn-primary-red btn-block" id="btnConvertToContractSide">
+            📄 一键转换为合同 (格式一致) →
           </button>
         </div>
       </aside>
     </div>
   </main>
 
-  <!-- Modal: Add Circle Hole / New Parametric Part -->
-  <div class="modal-backdrop" id="modalBackdrop" hidden>
+  <!-- ==================== STEP 5: CONTRACT AUTO-CONVERSION & ARCHIVE ==================== -->
+  <main class="view-panel" id="viewStep5">
+    <div class="workbench-3col commercial-layout">
+      <!-- Left: Historical Contracts List -->
+      <aside class="sidebar-left no-print">
+        <div class="panel-header">
+          <h3>历史合同档案库</h3>
+        </div>
+        <div class="search-box-wrap">
+          <input type="text" id="inpContractSearch" placeholder="按合同号 / 甲方 / 报价单号搜索..." />
+        </div>
+        <div class="part-list" id="contractHistoryList"></div>
+      </aside>
+
+      <!-- Center: WYSIWYG A4 Contract Sheet (100% Identical Items Table Format with Quotation!) -->
+      <section class="doc-Stage">
+        <div class="doc-action-bar no-print">
+          <div class="toolbar-left-group">
+            <span class="pane-badge cad-badge" id="ctActiveNoBadge">未选择合同</span>
+            <span class="sub-caption" id="ctLinkedQuoteNote"></span>
+          </div>
+          <div class="toolbar-btns">
+            <button class="btn btn-xs btn-outline" id="btnBackToLinkedQuote">← 查看源报价单</button>
+            <button class="btn btn-xs btn-outline" id="btnSaveContract">💾 保存合同</button>
+            <button class="btn btn-xs btn-outline" id="btnExportContractXlsx">📊 导出合同 Excel (.xlsx)</button>
+            <button class="btn btn-xs btn-primary-red" id="btnPrintContract">🖨 打印 / 导出合同 PDF</button>
+          </div>
+        </div>
+
+        <div class="doc-scroll">
+          <div class="a4-paper" id="contractPaperSheet">
+            <div class="doc-title-block">
+              <input type="text" id="ctTitleInp" class="doc-main-title-inp" value="产品购销及钢板下料加工合同" />
+            </div>
+
+            <div class="doc-meta-grid">
+              <div><label>甲方（需方）：</label><input type="text" id="ctBuyerName" class="doc-inline-inp" /></div>
+              <div><label>合同编号：</label><input type="text" id="ctContractNo" class="doc-inline-inp" readonly /></div>
+              <div><label>乙方（供方）：</label><input type="text" id="ctSellerName" class="doc-inline-inp" /></div>
+              <div><label>依据报价单号：</label><input type="text" id="ctQuoteNo" class="doc-inline-inp" readonly /></div>
+              <div><label>工程/项目名称：</label><input type="text" id="ctProjectName" class="doc-inline-inp" /></div>
+              <div><label>签订日期/地点：</label>
+                <span class="dual-inp">
+                  <input type="date" id="ctSignDate" class="doc-inline-inp" />
+                  <input type="text" id="ctSignPlace" class="doc-inline-inp" placeholder="签订地点" />
+                </span>
+              </div>
+            </div>
+
+            <div class="clause-heading">一、产品名称、规格、材质、数量、金额及设备配置（表格格式与确认报价单一致）：</div>
+
+            <!-- IDENTICAL 10-COLUMN COMMERCIAL TABLE -->
+            <table class="commercial-table" id="contractItemsTable">
+              <thead>
+                <tr>
+                  <th style="width:42px">序号</th>
+                  <th>零件 / 项目名称</th>
+                  <th style="width:130px">规格尺寸 (mm)</th>
+                  <th style="width:72px">材质</th>
+                  <th style="width:46px">单位</th>
+                  <th style="width:64px">数量</th>
+                  <th style="width:74px">单重(kg)</th>
+                  <th style="width:92px">含税单价(元)</th>
+                  <th style="width:98px">含税金额(元)</th>
+                  <th style="width:125px">工艺 / 备注</th>
+                </tr>
+              </thead>
+              <tbody id="contractItemsTbody"></tbody>
+              <tfoot>
+                <tr class="sub-row">
+                  <td colspan="8" class="text-right"><strong>加工零件明细小计：</strong></td>
+                  <td class="text-right"><strong id="ctSubtotalParts">0.00</strong></td>
+                  <td>含 <span id="ctTaxRateLabel">13</span>% 增值税</td>
+                </tr>
+              </tfoot>
+            </table>
+
+            <!-- IDENTICAL CONFIGURED EQUIPMENT TABLE -->
+            <div class="equip-doc-block" id="contractEquipBlock">
+              <div class="equip-doc-header">
+                <strong id="ctEquipSectionTitle">配套设备配置清单</strong>
+                <span class="no-print">
+                  <button class="btn-link" id="btnOpenEquipModalFromContract">⚙ 调整合同设备清单</button>
+                </span>
+              </div>
+              <table class="commercial-table equip-subtable">
+                <thead>
+                  <tr>
+                    <th style="width:42px">序号</th>
+                    <th style="width:170px">设备名称</th>
+                    <th style="width:120px">型号</th>
+                    <th style="width:110px">类别</th>
+                    <th style="width:46px">单位</th>
+                    <th style="width:58px">数量</th>
+                    <th>规格参数 / 加工能力</th>
+                    <th style="width:86px">单价(元)</th>
+                    <th style="width:92px">金额(元)</th>
+                  </tr>
+                </thead>
+                <tbody id="contractEquipTbody"></tbody>
+              </table>
+            </div>
+
+            <table class="commercial-table total-summary-table">
+              <tbody>
+                <tr class="grand-total-row">
+                  <td><strong>合同价税合计（人民币大写）：</strong><span class="rmb-upper" id="ctTotalCn">零元整</span></td>
+                  <td class="text-right"><strong>小写总金额：</strong><span class="rmb-num" id="ctTotalNum">¥0.00</span></td>
+                </tr>
+              </tbody>
+            </table>
+
+            <!-- Contract Legal Clauses -->
+            <div class="contract-clauses">
+              <div class="clause-row">
+                <label>二、交货期限：</label>
+                <input type="text" id="ctClauseDeliveryTime" class="doc-inline-inp" />
+              </div>
+              <div class="clause-row">
+                <label>三、交货地点与运输：</label>
+                <input type="text" id="ctClauseDeliveryPlace" class="doc-inline-inp" />
+              </div>
+              <div class="clause-row">
+                <label>四、结算与付款方式：</label>
+                <input type="text" id="ctClausePayment" class="doc-inline-inp" />
+              </div>
+              <div class="clause-row">
+                <label>五、质量标准与验收：</label>
+                <input type="text" id="ctClauseQuality" class="doc-inline-inp" />
+              </div>
+              <div class="clause-row">
+                <label>六、违约责任与争议解决：</label>
+                <input type="text" id="ctClauseDispute" class="doc-inline-inp" />
+              </div>
+            </div>
+
+            <!-- Formal Dual-Party Seal & Bank Info Block -->
+            <div class="doc-sign-grid contract-seal-grid">
+              <div class="sign-box bordered">
+                <div class="seal-title">甲 方（需方盖章）</div>
+                <div>单位名称：<span id="ctSealBuyerName">--</span></div>
+                <div>委托代理人：<input type="text" id="ctBuyerContact" class="doc-inline-inp short" /> 电话：<input type="text" id="ctBuyerPhone" class="doc-inline-inp short" /></div>
+                <div>单位地址：<input type="text" id="ctBuyerAddr" class="doc-inline-inp" /></div>
+                <div>纳税人识别号：<input type="text" id="ctBuyerTaxNo" class="doc-inline-inp" placeholder="选填税号" /></div>
+                <div>开户行及账号：<input type="text" id="ctBuyerBank" class="doc-inline-inp" placeholder="选填开户行账号" /></div>
+              </div>
+              <div class="sign-box bordered">
+                <div class="seal-title">乙 方（供方盖章）</div>
+                <div>单位名称：<span id="ctSealSellerName">--</span></div>
+                <div>委托代理人：<input type="text" id="ctSellerContact" class="doc-inline-inp short" /> 电话：<input type="text" id="ctSellerPhone" class="doc-inline-inp short" /></div>
+                <div>单位地址：<input type="text" id="ctSellerAddr" class="doc-inline-inp" /></div>
+                <div>纳税人识别号：<input type="text" id="ctSellerTaxNo" class="doc-inline-inp" /></div>
+                <div>开户行及账号：<input type="text" id="ctSellerBank" class="doc-inline-inp" /></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right: Contract Status & Actions -->
+      <aside class="sidebar-right no-print">
+        <div class="panel-header">
+          <h3>合同属性与履约状态</h3>
+        </div>
+        <div class="inspector-scroll">
+          <div class="form-section">
+            <div class="section-title">合同状态与附加费</div>
+            <div class="form-row">
+              <label>当前合同状态</label>
+              <select id="selContractStatus">
+                <option value="待签署">待签署</option>
+                <option value="已生效">已生效</option>
+                <option value="生产履行中">生产履行中</option>
+                <option value="履行完毕">履行完毕</option>
+              </select>
+            </div>
+            <div class="form-grid-2">
+              <div class="form-row">
+                <label>运杂费 (元)</label>
+                <input type="number" id="inpCtFreight" step="10" value="0" />
+              </div>
+              <div class="form-row">
+                <label>优惠减免 (元)</label>
+                <input type="number" id="inpCtDiscount" step="10" value="0" />
+              </div>
+            </div>
+            <div class="form-row">
+              <label class="chk-label">
+                <input type="checkbox" id="chkCtEquipInTotal" />
+                设备清单金额计入合同总价
+              </label>
+            </div>
+          </div>
+
+          <div class="form-section metrics-card">
+            <div class="section-title">格式一致性校验</div>
+            <div class="sub-caption">
+              ✓ 明细表格列结构与源报价单 100% 一致<br />
+              ✓ 大小写人民币金额自动联动核算<br />
+              ✓ 导出 Excel (.xlsx) 与 A4 打印排版同步更新
+            </div>
+          </div>
+        </div>
+
+        <div class="inspector-footer col">
+          <button class="btn btn-primary-red btn-block" id="btnSaveContractSide">💾 保存合同更改</button>
+          <button class="btn btn-outline btn-block" id="btnExportContractXlsxSide">📊 导出合同 Excel (.xlsx)</button>
+        </div>
+      </aside>
+    </div>
+  </main>
+
+  <!-- ==================== MODALS (Hole / Parametric Part / Quote Template / Equipment Config / Settings) ==================== -->
+  <div class="modal-backdrop no-print" id="modalBackdrop" hidden>
+    <!-- 1. Hole Modal -->
     <div class="modal-card" id="modalHoleCard" hidden>
       <h3>手动添加 / 编辑内孔</h3>
       <div class="form-grid-3">
@@ -476,11 +978,12 @@
         </div>
       </div>
       <div class="modal-actions">
-        <button class="btn btn-outline" id="btnCancelModal">取消</button>
+        <button class="btn btn-outline" data-close-modal>取消</button>
         <button class="btn btn-primary-red" id="btnSaveHoleModal">确定保存</button>
       </div>
     </div>
 
+    <!-- 2. Parametric Part Modal -->
     <div class="modal-card" id="modalParamPartCard" hidden>
       <h3>手动新建参数化零件</h3>
       <div class="form-row">
@@ -509,8 +1012,139 @@
         </div>
       </div>
       <div class="modal-actions">
-        <button class="btn btn-outline" id="btnCancelParamModal">取消</button>
+        <button class="btn btn-outline" data-close-modal>取消</button>
         <button class="btn btn-primary-red" id="btnCreateParamPart">创建零件</button>
+      </div>
+    </div>
+
+    <!-- 3. Quote Template Manager Modal -->
+    <div class="modal-card wide" id="modalTemplateCard" hidden>
+      <h3>报价单模板配置管理</h3>
+      <div class="form-grid-2">
+        <div class="form-row">
+          <label>编辑现有模板或新建</label>
+          <select id="tplModalSelect"></select>
+        </div>
+        <div class="form-row">
+          <label>模板名称</label>
+          <input type="text" id="tplModalName" />
+        </div>
+      </div>
+      <div class="form-grid-3">
+        <div class="form-row">
+          <label>供方公司名称</label>
+          <input type="text" id="tplCompanyName" />
+        </div>
+        <div class="form-row">
+          <label>默认联系人</label>
+          <input type="text" id="tplCompanyContact" />
+        </div>
+        <div class="form-row">
+          <label>联系电话</label>
+          <input type="text" id="tplCompanyPhone" />
+        </div>
+      </div>
+      <div class="form-grid-2">
+        <div class="form-row">
+          <label>供方地址</label>
+          <input type="text" id="tplCompanyAddr" />
+        </div>
+        <div class="form-row">
+          <label>开户行及账号 / 税号</label>
+          <input type="text" id="tplCompanyBank" />
+        </div>
+      </div>
+      <div class="form-grid-3">
+        <div class="form-row">
+          <label>材料核算模式</label>
+          <select id="tplWeightMode">
+            <option value="gross">按排版钢板耗材分摊</option>
+            <option value="net">按零件净重 × 损耗系数</option>
+          </select>
+        </div>
+        <div class="form-row">
+          <label>默认损耗系数</label>
+          <input type="number" id="tplLossFactor" step="0.02" value="1.15" />
+        </div>
+        <div class="form-row">
+          <label>增值税率 (%)</label>
+          <input type="number" id="tplTaxRate" step="1" value="13" />
+        </div>
+      </div>
+      <div class="form-grid-3">
+        <div class="form-row">
+          <label>切割费 (元/米/mm厚)</label>
+          <input type="number" id="tplCutRate" step="0.02" value="0.18" />
+        </div>
+        <div class="form-row">
+          <label>穿孔单价 (元/次)</label>
+          <input type="number" id="tplPierceRate" step="0.1" value="0.5" />
+        </div>
+        <div class="form-row">
+          <label>管理毛利率 (%)</label>
+          <input type="number" id="tplMarginPct" step="1" value="12" />
+        </div>
+      </div>
+      <div class="form-row">
+        <label>材质基准单价 JSON (元/kg)</label>
+        <input type="text" id="tplMatPricesJson" />
+      </div>
+      <div class="form-row">
+        <label>默认报价说明条款</label>
+        <textarea id="tplQuoteTerms" rows="2" class="doc-textarea"></textarea>
+      </div>
+      <div class="modal-actions">
+        <button class="btn btn-outline" id="btnNewTplInModal">＋另存为新模板</button>
+        <button class="btn btn-outline" data-close-modal>关闭</button>
+        <button class="btn btn-primary-red" id="btnSaveTemplateModal">保存模板配置</button>
+      </div>
+    </div>
+
+    <!-- 4. Equipment List Customizer Modal -->
+    <div class="modal-card wide" id="modalEquipCard" hidden>
+      <h3>设备清单按要求配置（关联当前报价单 / 合同）</h3>
+      <div class="equip-modal-grid">
+        <div>
+          <div class="section-title">基础设备库（点击“＋加入”选入右侧清单）</div>
+          <div class="hole-list" id="equipCatalogModalList" style="max-height:230px"></div>
+          <div class="form-grid-3" style="margin-top:8px">
+            <input type="text" id="newEqName" placeholder="新设备名称" />
+            <input type="text" id="newEqModel" placeholder="型号规格" />
+            <button class="btn btn-xs btn-outline" id="btnAddNewCatalogEquip">＋存入设备库</button>
+          </div>
+        </div>
+        <div>
+          <div class="section-title">
+            <span>当前单据已配设备清单</span>
+            <button class="btn-link" id="btnClearDocEquip">清空</button>
+          </div>
+          <div class="hole-list" id="docActiveEquipModalList" style="max-height:230px"></div>
+          <div class="form-row" style="margin-top:8px">
+            <label class="chk-label">
+              <input type="checkbox" id="modalChkEquipInTotal" />
+              将设备金额计入单据总价（随单交付设备勾选；供方产线保障清单不勾选）
+            </label>
+          </div>
+        </div>
+      </div>
+      <div class="modal-actions">
+        <button class="btn btn-outline" id="btnSaveEquipAsPreset">保存当前组合为新预设</button>
+        <button class="btn btn-outline" data-close-modal>取消</button>
+        <button class="btn btn-primary-red" id="btnApplyEquipModal">应用到当前单据</button>
+      </div>
+    </div>
+
+    <!-- 5. System & DWG Converter Settings Modal -->
+    <div class="modal-card" id="modalSettingsCard" hidden>
+      <h3>系统配置（DWG 矢量转换器）</h3>
+      <div class="form-row">
+        <label>本机 ODAFileConverter.exe 或 dwg2dxf.exe 完整路径（选填）</label>
+        <input type="text" id="inpOdaPath" placeholder="例如: C:\Program Files\ODA\ODAFileConverter\ODAFileConverter.exe" />
+      </div>
+      <div class="empty-hint" id="detectedOdaHint" style="margin-top:6px"></div>
+      <div class="modal-actions">
+        <button class="btn btn-outline" data-close-modal>关闭</button>
+        <button class="btn btn-primary-red" id="btnSaveSettings">保存设置</button>
       </div>
     </div>
   </div>

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import io
 import os
 import socket
@@ -71,6 +72,35 @@ class DesktopBridge:
         with open(target_path, "w", encoding="utf-8", newline="") as f:
             f.write(content)
         return {"saved": True, "path": target_path}
+
+    def save_binary_file(
+        self,
+        default_filename: str,
+        b64_content: str,
+        file_type_desc: str = "Excel 工作簿 (*.xlsx)",
+    ) -> Dict[str, Any]:
+        if not self._window:
+            return {"saved": False}
+        result = self._window.create_file_dialog(
+            webview.FileDialog.SAVE,
+            save_filename=default_filename,
+            file_types=(file_type_desc, "所有文件 (*.*)"),
+        )
+        if not result:
+            return {"saved": False}
+        target_path = result[0] if isinstance(result, (list, tuple)) else str(result)
+        if not target_path:
+            return {"saved": False}
+        raw = base64.b64decode(b64_content)
+        with open(target_path, "wb") as f:
+            f.write(raw)
+        return {"saved": True, "path": target_path}
+
+    def print_window(self) -> bool:
+        if self._window:
+            self._window.evaluate_js("window.print();")
+            return True
+        return False
 
 
 def main() -> None:
