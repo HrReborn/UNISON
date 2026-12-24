@@ -28,6 +28,7 @@ const state = {
 
   // Step 3: Nesting
   nestGroups: [],
+  nestingRevision: 0,
   activeGroupIdx: 0,
   activeSheetIdx: 0,
   selectedPlacementUid: null,
@@ -68,6 +69,35 @@ function toast(msg, isError = false) {
 
 function uid(prefix = "id") {
   return `${prefix}-${Math.random().toString(36).slice(2, 9)}`;
+}
+
+async function showRequestError(res, fallback) {
+  const { detail } = await res.json().catch(() => ({}));
+  toast(typeof detail === "string" && detail ? detail : fallback, true);
+}
+
+function isIncluded(p) {
+  return p.status !== "ignored" && p.include_in_nesting !== false;
+}
+
+function reviewReasons(p) {
+  return Array.isArray(p.review_reasons) ? p.review_reasons : [];
+}
+
+function needsSingleCheck(p) {
+  return p.needs_calibration === true || (p.status !== "confirmed" && reviewReasons(p).length > 0);
+}
+
+function checkReadyForProcessing() {
+  const parts = state.parts.filter(isIncluded);
+  if (!parts.length) {
+    toast("请先勾选要排版和报价的零件", true);
+    return false;
+  }
+  const pending = parts.find((p) => p.needs_calibration || p.status !== "confirmed");
+  if (!pending) return true;
+  toast(`请先在「CAD零件核对」中${pending.needs_calibration ? "校准尺寸并" : ""}确认「${pending.name}」`, true);
+  return false;
 }
 
 function arrayBufferToBase64(buffer) {
@@ -206,6 +236,7 @@ function polygonPerimeter(pts) {
 
 function recalcPartLocal(part) {
   if (!part || !part.outer || part.outer.length < 3) return;
+  markPartChanged(part);
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
   for (const [x, y] of part.outer) {
     if (x < minX) minX = x;
@@ -230,7 +261,8 @@ function recalcPartLocal(part) {
   part.width_mm = Number(Math.max(0.1, maxX).toFixed(2));
   part.height_mm = Number(Math.max(0.1, maxY).toFixed(2));
 
-  const outerArea = Math.abs(polygonSignedArea(part.outer));
+  const outerArea = part.circular_outer ? Math.PI * (part.width_mm / 2) ** 2 : Math.abs(polygonSignedArea(part.outer));
+  const perimeter = part.circular_outer ? Math.PI * part.width_mm : polygonPerimeter(part.outer);
   let holeArea = 0, holePerim = 0;
   for (const h of part.holes || []) {
     if (h.type === "circle" && h.diameter > 0) {
@@ -242,9 +274,9 @@ function recalcPartLocal(part) {
       holePerim += polygonPerimeter(h.points);
     }
   }
-  const netArea = Math.max(1, outerArea - holeArea);
+  const netArea = Math.max(0, outerArea - holeArea);
   part.net_area_mm2 = Number(netArea.toFixed(1));
-  part.cut_length_mm = Number((polygonPerimeter(part.outer) + holePerim).toFixed(1));
+  part.cut_length_mm = Number((perimeter + holePerim).toFixed(1));
   part.weight_kg = Number((netArea * Math.max(0.1, Number(part.thickness) || 10) * STEEL_DENSITY * 1e-6).toFixed(3));
 }
 
@@ -266,6 +298,8 @@ function switchStep(step) {
       fitCadCanvas();
     });
   } else if (step === 3) {
+    renderNestSidebars();
+    recomputeSheetCollisionsAndKPIs();
     requestAnimationFrame(() => {
       resizeNestCanvas();
       fitNestCanvas();
@@ -279,8 +313,12 @@ function switchStep(step) {
 }
 
 function updateTopBadges() {
-  const activeParts = state.parts.filter((p) => p.status !== "ignored");
-  const confirmedParts = activeParts.filter((p) => p.status === "confirmed");
+  const activeParts = state.parts.filter(isIncluded);
+  const confirmedParts = activeParts.filter((p) => p.status === "confirmed" && !p.needs_calibration);
+  const manualCount = activeParts.filter(needsSingleCheck).length;
+  const batch = document.getElementById("btnConfirmAllAndNest");
+  batch.disabled = !activeParts.length || manualCount > 0;
+  batch.textContent = manualCount ? `请先逐件核对（剩余 ${manualCount} 件）` : "确认勾选件并自动排版 →";
   document.getElementById("badgeFileCount").textContent = String(state.files.length);
   document.getElementById("badgeConfirmCount").textContent = `${confirmedParts.length}/${activeParts.length}`;
   document.getElementById("tabStep2").disabled = state.files.length === 0 && state.parts.length === 0;
@@ -301,7 +339,7 @@ async function loadSamplesList() {
     const noteEl = document.getElementById("dwgConverterStatusNote");
     noteEl.textContent = data.dwg_converter_ready
       ? `✓ 已就绪 DWG 矢量转换器`
-      : `提示：PDF / DXF / 图片支持原生矢量/轮廓提取；DWG 未配 ODA 时自动提取内嵌预览`;
+      : "DWG 转换器未配置，内嵌缩略图仅供预览，无法提取零件";
 
     grid.innerHTML = "";
     for (const item of data.samples || []) {
@@ -353,7 +391,7 @@ async function loadSamplesBatch(filenames, autoJumpStep2 = false) {
     });
     if (!res.ok) throw new Error((await res.json()).detail || "载入失败");
     const session = await res.json();
-    await applySessionState(session, autoJumpStep2);
+    await applySessionState(session, autoJumpStep2, true);
   } catch (err) {
     toast(err.message, true);
   }
@@ -374,50 +412,50 @@ async function uploadBatchFiles(fileList) {
     const res = await fetch("/api/upload-batch", { method: "POST", body: fd });
     if (!res.ok) throw new Error((await res.json()).detail || "批量解析失败");
     const session = await res.json();
-    await applySessionState(session, fileList.length === 1);
+    await applySessionState(session, fileList.length === 1, true);
   } catch (err) {
     toast(err.message, true);
   }
 }
 
-async function applySessionState(session, jumpStep2 = false) {
+async function applySessionState(session, jumpStep2 = false, importing = false) {
+  const appending = importing && state.sessionId === session.session_id;
+  const oldFiles = new Set(state.files.map((f) => f.file_id));
   state.sessionId = session.session_id;
   state.taskNo = session.task_no || "";
   state.taskTitle = session.title || "";
   state.customerName = session.customer_name || "";
   state.files = session.files || [];
-  state.parts = session.parts || [];
-  if (session.nesting && session.nesting.groups) {
-    state.nestGroups = session.nesting.groups;
-  }
+  // Appending drawings must not replace unsaved corrections or locally added parts.
+  const incoming = session.parts || [];
+  state.parts = appending ? state.parts.concat(incoming.filter((p) => !oldFiles.has(p.source_file_id))) : incoming;
+  resetNesting(importing ? [] : session.nesting?.groups || []);
 
   document.getElementById("inpTaskTitle").value = state.taskTitle;
   document.getElementById("inpTaskCustomer").value = state.customerName;
 
   state.pdfImgCache = {};
-  if (state.files.length > 0) {
-    state.activeFileId = state.files[0].file_id;
-    await ensureFilePreviewLoaded(state.activeFileId);
-  }
-  state.selectedPartId = state.parts.length ? state.parts[0].id : null;
-  if (state.selectedPartId) {
-    const p0 = getSelectedPart();
-    if (p0 && p0.source_file_id) {
-      state.activeFileId = p0.source_file_id;
-      await ensureFilePreviewLoaded(state.activeFileId);
-    }
-  }
-
+  const first = (appending && state.files.find((f) => !oldFiles.has(f.file_id))) || state.files[0];
   renderUploadedQueueTable();
-  renderSourceFileSelect();
-  renderPartList();
-  populatePartInspector();
-  updateTopBadges();
+  await selectSourceFile(first?.file_id ?? null);
 
   if (jumpStep2) {
     switchStep(2);
   }
   toast(`当前任务共 ${state.files.length} 份图纸，提取 ${state.parts.length} 个候选零件`);
+}
+
+async function selectSourceFile(fileId, part = state.parts.find((p) => p.source_file_id === fileId)) {
+  state.activeFileId = fileId;
+  state.selectedPartId = part?.id ?? null;
+  state.selectedHoleId = null;
+  state.pdfImg = null;
+  setBoxExtractMode(false);
+  renderSourceFileSelect();
+  renderPartList();
+  populatePartInspector();
+  fitCadCanvas();
+  if (fileId && await ensureFilePreviewLoaded(fileId)) fitPdfCanvas();
 }
 
 async function ensureFilePreviewLoaded(fileId) {
@@ -429,13 +467,18 @@ async function ensureFilePreviewLoaded(fileId) {
     return state.pdfImg;
   }
   return new Promise((resolve) => {
+    const cache = state.pdfImgCache;
     const img = new Image();
     img.onload = () => {
-      state.pdfImgCache[cacheKey] = img;
+      if (cache !== state.pdfImgCache || state.activeFileId !== fileId) return resolve(null);
+      cache[cacheKey] = img;
       state.pdfImg = img;
       resolve(img);
     };
-    img.onerror = () => resolve(null);
+    img.onerror = () => {
+      if (state.activeFileId === fileId && cache === state.pdfImgCache) toast("图纸预览加载失败", true);
+      resolve(null);
+    };
     img.src = f.preview_url + (f.preview_url.includes("?") ? "&" : "?") + "_t=" + Date.now();
   });
 }
@@ -459,17 +502,11 @@ function renderUploadedQueueTable() {
       <td><strong>${f.filename}</strong></td>
       <td>${f.detected_scale_label}</td>
       <td>${f.parse_note}</td>
-      <td><strong>${f.part_count}</strong> 件</td>
+      <td><strong>${state.parts.filter((p) => p.source_file_id === f.file_id).length}</strong> 件</td>
       <td><button class="btn btn-xs btn-outline">查看核对</button></td>
     `;
     tr.querySelector("button").addEventListener("click", async () => {
-      state.activeFileId = f.file_id;
-      const firstPart = state.parts.find((p) => p.source_file_id === f.file_id);
-      if (firstPart) state.selectedPartId = firstPart.id;
-      await ensureFilePreviewLoaded(f.file_id);
-      renderSourceFileSelect();
-      renderPartList();
-      populatePartInspector();
+      await selectSourceFile(f.file_id);
       switchStep(2);
     });
     tbody.appendChild(tr);
@@ -565,8 +602,41 @@ function renderSourceFileSelect() {
     sel.appendChild(opt);
   }
   const curF = state.files.find((x) => x.file_id === state.activeFileId);
+  const previewOnly = curF?.preview_only === true;
+  document.getElementById("previewOnlyNote").hidden = !previewOnly;
+  document.getElementById("btnToggleBoxExtract").disabled = !curF || previewOnly;
   document.getElementById("leftSourceFileBadge").textContent = curF ? `${curF.file_type}: ${curF.filename}` : "原始图纸";
   document.getElementById("scaleInfoText").textContent = curF ? `比例: ${curF.detected_scale_label}` : "比例: --";
+}
+
+function setBoxExtractMode(on) {
+  state.boxExtractMode = on;
+  state.cropDrag = null;
+  document.getElementById("btnToggleBoxExtract").classList.toggle("active", on);
+  document.getElementById("cropHintBanner").hidden = !on;
+  document.getElementById("pdfCanvas").style.cursor = on ? "crosshair" : "grab";
+  drawPdfCanvas();
+}
+
+function alreadyExtracted(candidate) {
+  const a = candidate.pdf_bbox;
+  if (!a) return false;
+  return state.parts.some((part) => {
+    const b = part.pdf_bbox;
+    if (!b || part.source_file_id !== candidate.source_file_id || part.status === "ignored") return false;
+    const w = Math.min(a[2], b[2]) - Math.max(a[0], b[0]);
+    const h = Math.min(a[3], b[3]) - Math.max(a[1], b[1]);
+    if (w <= 0 || h <= 0) return false;
+    const union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - w * h;
+    return w * h / union >= 0.9;
+  });
+}
+
+function partStatus(p) {
+  if (p.status === "ignored") return ["已忽略", "ignored"];
+  if (p.needs_calibration) return ["待校准", "pending"];
+  if (p.status === "confirmed") return ["已确认", "confirmed"];
+  return [needsSingleCheck(p) ? "需单件核对" : "待确认", "pending"];
 }
 
 function renderPartList() {
@@ -575,7 +645,7 @@ function renderPartList() {
   updateTopBadges();
 
   if (!state.parts.length) {
-    container.innerHTML = `<div class="empty-hint">暂无零件，请使用上方“框选区域提取”或“＋新建”</div>`;
+    container.innerHTML = `<div class="empty-hint">暂无零件，可手动新建</div>`;
     return;
   }
 
@@ -585,12 +655,7 @@ function renderPartList() {
       "part-card" +
       (p.id === state.selectedPartId ? " active" : "") +
       (p.status === "ignored" ? " ignored" : "");
-    const statusMap = {
-      pending: ["待确认", "pending"],
-      confirmed: ["已确认", "confirmed"],
-      ignored: ["已忽略", "ignored"],
-    };
-    const [stLabel, stCls] = statusMap[p.status] || statusMap.pending;
+    const [stLabel, stCls] = partStatus(p);
 
     div.innerHTML = `
       <div class="part-card-top">
@@ -600,18 +665,16 @@ function renderPartList() {
       <div class="part-card-meta">
         <div>${p.material} · 厚 ${p.thickness}mm · <strong>${p.quantity} 件</strong></div>
         <div>${p.width_mm} × ${p.height_mm} mm · 内孔 ${p.holes.length}</div>
+        ${!isIncluded(p) ? "<strong>不参与排版与报价</strong>" : ""}
         ${state.files.length > 1 && p.source_filename ? `<div style="color:#0284c7">源自: ${p.source_filename}</div>` : ""}
       </div>
     `;
-    div.addEventListener("click", async () => {
+    div.addEventListener("click", () => {
+      if (p.source_file_id && p.source_file_id !== state.activeFileId) {
+        return selectSourceFile(p.source_file_id, p);
+      }
       state.selectedPartId = p.id;
       state.selectedHoleId = null;
-      if (p.source_file_id && p.source_file_id !== state.activeFileId) {
-        state.activeFileId = p.source_file_id;
-        await ensureFilePreviewLoaded(state.activeFileId);
-        renderSourceFileSelect();
-        fitPdfCanvas();
-      }
       renderPartList();
       populatePartInspector();
       fitCadCanvas();
@@ -621,34 +684,49 @@ function renderPartList() {
   }
 }
 
-function populatePartInspector() {
-  const p = getSelectedPart();
-  const body = document.getElementById("partInspectorBody");
+function renderReviewStatus(p) {
   const pill = document.getElementById("curPartStatusPill");
-  document.getElementById("btnDeleteSelectedHole").disabled = !state.selectedHoleId;
-
-  if (!p) {
-    body.style.opacity = "0.4";
-    pill.textContent = "无零件";
-    pill.className = "status-pill ignored";
-    return;
-  }
-  body.style.opacity = "1";
-
-  const statusMap = {
-    pending: ["待确认", "pending"],
-    confirmed: ["已确认", "confirmed"],
-    ignored: ["已忽略", "ignored"],
-  };
-  const [stText, stCls] = statusMap[p.status] || statusMap.pending;
+  const [stText, stCls] = p ? partStatus(p) : ["无零件", "ignored"];
   pill.textContent = stText;
   pill.className = `status-pill ${stCls}`;
+  const note = document.getElementById("partReviewNote");
+  const confirmBtn = document.getElementById("btnConfirmCurPart");
+  confirmBtn.disabled = !p || !!p.needs_calibration || p.status === "ignored";
+  confirmBtn.textContent = p?.needs_calibration ? "请先校准尺寸" : "✓ 确认零件并继续";
+  const messages = [];
+  if (!p) {
+    const file = state.files.find((f) => f.file_id === state.activeFileId);
+    if (file && !file.preview_only) messages.push(file.parse_note || "本页未识别到零件");
+  } else {
+    if (p.needs_calibration) messages.push("请对照原图，应用准确的外形尺寸或快捷比例。");
+    if (p.manually_calibrated && !p.needs_calibration) messages.push(`已人工校准至 ${p.width_mm} × ${p.height_mm} mm`);
+    if (reviewReasons(p).length) {
+      messages.push("识别时的提示", ...reviewReasons(p).map((reason) => "• " + reason));
+    }
+  }
+  note.hidden = !messages.length;
+  note.classList.toggle("checked", !!p && !needsSingleCheck(p));
+  note.textContent = messages.join("\n");
+}
 
+function populatePartInspector() {
+  const p = getSelectedPart();
+  renderReviewStatus(p);
+  if (p) {
+    const label = p.manually_calibrated ? "已人工校准" : p.scale_label || "手动创建";
+    document.getElementById("scaleInfoText").textContent = label;
+  }
+  document.getElementById("partInspectorBody").hidden = !p;
+  document.getElementById("btnIgnorePart").disabled = !p;
+  document.getElementById("btnDeleteSelectedHole").disabled = !state.selectedHoleId;
+  if (!p) return;
+  document.getElementById("btnIgnorePart").textContent = p.status === "ignored" ? "恢复此项" : "忽略此项";
   document.getElementById("inpPartName").value = p.name;
   document.getElementById("inpPartMaterial").value = p.material;
   document.getElementById("inpPartThickness").value = p.thickness;
   document.getElementById("inpPartQty").value = p.quantity;
-  document.getElementById("chkIncludeNesting").checked = p.include_in_nesting !== false && p.status !== "ignored";
+  document.getElementById("chkIncludeNesting").checked = isIncluded(p);
+  document.getElementById("chkIncludeNesting").disabled = p.status === "ignored";
   document.getElementById("inpCalibW").value = p.width_mm;
   document.getElementById("inpCalibH").value = p.height_mm;
 
@@ -958,7 +1036,15 @@ function pointInPoly(pt, poly) {
 }
 
 function scalePartGeometry(part, factorX, factorY) {
-  part.outer = part.outer.map(([x, y]) => [Number((x * factorX).toFixed(2)), Number((y * factorY).toFixed(2))]);
+  if (Math.abs(factorX - factorY) * part.width_mm > .01) part.circular_outer = false;
+  part.needs_calibration = false;
+  part.manually_calibrated = true;
+  if (part.circular_outer) {
+    const d = Number((part.width_mm * factorX).toFixed(2));
+    part.outer = makeCirclePoints(d / 2, d / 2, d, part.outer.length);
+  } else {
+    part.outer = part.outer.map(([x, y]) => [Number((x * factorX).toFixed(2)), Number((y * factorY).toFixed(2))]);
+  }
   for (const h of part.holes || []) {
     if (h.type === "circle" && Math.abs(factorX - factorY) < 1e-3) {
       h.cx = Number((h.cx * factorX).toFixed(2));
@@ -1017,6 +1103,28 @@ function getActiveSheet() {
   return g && g.sheets ? g.sheets[state.activeSheetIdx] || null : null;
 }
 
+function resetNesting(groups = []) {
+  state.nestingRevision++;
+  state.nestGroups = groups;
+  state.activeGroupIdx = 0;
+  state.activeSheetIdx = 0;
+  state.selectedPlacementUid = null;
+  state.undoStack = [];
+  state.collisions.clear();
+  document.getElementById("btnNestUndo").disabled = true;
+  document.getElementById("badgeNestSummary").textContent = groups.length ? "已排版" : "未排版";
+  if (state.step === 3) {
+    renderNestSidebars();
+    recomputeSheetCollisionsAndKPIs();
+    drawNestCanvas();
+  }
+}
+
+function markPartChanged(p) {
+  if (p.status === "confirmed") p.status = "pending";
+  if (isIncluded(p)) resetNesting();
+}
+
 function pushUndoSnapshot() {
   const g = getActiveGroup();
   if (!g) return;
@@ -1037,11 +1145,9 @@ function popUndoSnapshot() {
 }
 
 async function runAutoNesting() {
-  const activeParts = state.parts.filter((p) => p.status !== "ignored" && p.include_in_nesting !== false);
-  if (!activeParts.length) {
-    toast("请先保留至少一个有效零件再执行排版", true);
-    return;
-  }
+  if (!checkReadyForProcessing()) return;
+  const revision = state.nestingRevision;
+  const activeParts = state.parts.filter(isIncluded);
   const sheetW = Number(document.getElementById("inpSheetW").value) || 6000;
   const sheetH = Number(document.getElementById("inpSheetH").value) || 1500;
   const margin = Number(document.getElementById("inpSheetMargin").value) || 0;
@@ -1062,23 +1168,14 @@ async function runAutoNesting() {
       max_sheets: 30,
     }),
   });
-  if (!res.ok) {
-    toast("自动排版失败", true);
-    return;
-  }
+  if (!res.ok) return showRequestError(res, "自动排版失败");
   const data = await res.json();
-  state.nestGroups = data.groups || [];
-  state.activeGroupIdx = 0;
-  state.activeSheetIdx = 0;
-  state.selectedPlacementUid = null;
-  state.undoStack = [];
-  document.getElementById("btnNestUndo").disabled = true;
-
+  if (revision !== state.nestingRevision) return toast("零件已变动，请重新排版", true);
+  resetNesting(data.groups || []);
   switchStep(3);
-  renderNestSidebars();
-  recomputeSheetCollisionsAndKPIs();
-  fitNestCanvas();
-  toast(`排版完成（共 ${state.nestGroups.length} 个材质/板厚分组）`);
+  const unplaced = state.nestGroups.reduce((n, g) => n + (g.unplaced_count || 0), 0);
+  if (unplaced) toast(`有 ${unplaced} 件未排入，请检查尺寸、板幅和数量`, true);
+  else toast(`排版完成（共 ${state.nestGroups.length} 个材质/板厚分组）`);
 }
 
 function getPlacementWorldGeometry(pl, part) {
@@ -1160,7 +1257,18 @@ function recomputeSheetCollisionsAndKPIs() {
   const g = getActiveGroup();
   const sheet = getActiveSheet();
   const partsMap = getPartsByIdMap();
-  if (!g || !sheet) return;
+  if (!g || !sheet) {
+    document.getElementById("nestCanvasTitle").textContent = g ? "本组尚未排入零件" : "请执行自动排版";
+    document.getElementById("collisionStatusBadge").textContent = "待排版";
+    document.getElementById("nestQtyCheckList").textContent = "";
+    document.getElementById("selectedPlacementEmpty").hidden = false;
+    document.getElementById("selectedPlacementForm").hidden = true;
+    document.querySelectorAll("#viewStep3 .metrics-card [id^='kpi']").forEach((el) => {
+      if (el.id === "kpiCurSheetBar") el.style.width = "0%";
+      else el.textContent = "--";
+    });
+    return;
+  }
 
   const sw = g.sheet_width, sh = g.sheet_height;
   const margin = Number(document.getElementById("inpSheetMargin").value) || 0;
@@ -1303,7 +1411,7 @@ function renderNestSidebars() {
     sList.appendChild(div);
   });
 
-  const groupParts = state.parts.filter((p) => p.status !== "ignored" && `${p.material}_${p.thickness}mm` === g.group_key);
+  const groupParts = state.parts.filter((p) => isIncluded(p) && `${p.material}_${p.thickness}mm` === g.group_key);
   for (const p of groupParts) {
     const item = document.createElement("div");
     item.className = "palette-item";
@@ -1591,7 +1699,10 @@ function initBlankQuotationIfEmpty() {
 }
 
 async function generateQuotationFromNesting() {
+  if (!checkReadyForProcessing()) return;
+  const revision = state.nestingRevision;
   await saveCurrentTaskToDB();
+  if (state.nestingRevision !== revision) return toast("零件已变动，请重新核对", true);
   const tplId = document.getElementById("selQuoteTemplate").value || (state.templates[0] && state.templates[0].id) || "";
   const eqPresetId = document.getElementById("selEquipPreset").value || (state.equipPresets[0] && state.equipPresets[0].id) || "";
 
@@ -1610,10 +1721,7 @@ async function generateQuotationFromNesting() {
       groups: state.nestGroups,
     }),
   });
-  if (!res.ok) {
-    toast("生成报价单失败", true);
-    return;
-  }
+  if (!res.ok) return showRequestError(res, "生成报价单失败");
   const data = await res.json();
   state.currentQuote = data.quotation;
   switchStep(4);
@@ -2227,7 +2335,7 @@ function bindEvents() {
       document.getElementById("inpOdaPath").value = d.oda_converter_path || "";
       document.getElementById("detectedOdaHint").textContent = d.dwg_converter_detected
         ? `当前已生效转换器: ${d.dwg_converter_detected}`
-        : "当前未检测到 ODAFileConverter，DWG 将读取内嵌预览图。安装免费 ODA File Converter 后填入路径即可开启 DWG 1:1 矢量解析。";
+          : "当前未检测到 DWG 转换器，内嵌缩略图仅供预览。请配置矢量转换器后重新导入，或提供 DXF 文件。";
     }
     showModalCard("modalSettingsCard");
   });
@@ -2250,7 +2358,7 @@ function bindEvents() {
     state.customerName = "";
     state.files = [];
     state.parts = [];
-    state.nestGroups = [];
+    resetNesting();
     document.getElementById("inpTaskTitle").value = "";
     document.getElementById("inpTaskCustomer").value = "";
     renderUploadedQueueTable();
@@ -2263,6 +2371,7 @@ function bindEvents() {
     state.sessionId = null;
     state.files = [];
     state.parts = [];
+    resetNesting();
     renderUploadedQueueTable();
     updateTopBadges();
   });
@@ -2296,17 +2405,7 @@ function bindEvents() {
   });
 
   // Step 2 Events
-  document.getElementById("selActiveSourceFile").addEventListener("change", async (e) => {
-    state.activeFileId = e.target.value;
-    await ensureFilePreviewLoaded(state.activeFileId);
-    const firstP = state.parts.find((p) => p.source_file_id === state.activeFileId);
-    if (firstP) state.selectedPartId = firstP.id;
-    renderSourceFileSelect();
-    renderPartList();
-    populatePartInspector();
-    fitPdfCanvas();
-    fitCadCanvas();
-  });
+  document.getElementById("selActiveSourceFile").addEventListener("change", (e) => selectSourceFile(e.target.value));
 
   document.getElementById("btnPdfFit").addEventListener("click", fitPdfCanvas);
   document.getElementById("btnPdfZoomIn").addEventListener("click", () => {
@@ -2317,39 +2416,43 @@ function bindEvents() {
     state.pdfView.scale /= 1.25;
     drawPdfCanvas();
   });
-  document.getElementById("btnPdfRotate").addEventListener("click", async () => {
-    if (!state.sessionId || !state.activeFileId) return;
-    toast("正在旋转当前图纸并重新识别...");
-    const res = await fetch(`/api/session/${state.sessionId}/file/${state.activeFileId}/rotate`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ delta_deg: 90 }),
-    });
-    if (res.ok) {
+  const rotateBtn = document.getElementById("btnPdfRotate");
+  rotateBtn.addEventListener("click", async () => {
+    const { sessionId, activeFileId: fileId } = state;
+    if (!sessionId || !fileId) return;
+    const isPageCandidate = (p) => p.source_file_id === fileId && p.source_filename !== "手动参数化创建";
+    if (state.parts.some(isPageCandidate) &&
+        !window.confirm("旋转将重新识别本页，替换本页的识别结果、框选件及其人工修改，并清除当前排版。继续旋转吗？")) return;
+    setBoxExtractMode(false);
+    rotateBtn.disabled = true;
+    try {
+      const res = await fetch(`/api/session/${sessionId}/file/${fileId}/rotate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ delta_deg: 90 }),
+      });
+      if (!res.ok) return showRequestError(res, "旋转图纸失败");
       const s = await res.json();
-      state.files = s.files;
-      state.parts = s.parts;
+      if (state.sessionId !== sessionId) return;
+      const page = s.files.find((f) => f.file_id === fileId);
+      state.files = state.files.map((f) => f.file_id === fileId ? page : f);
+      const incoming = s.parts.filter(isPageCandidate);
+      if (incoming.length || state.parts.some(isPageCandidate)) {
+        state.parts = state.parts.filter((p) => !isPageCandidate(p)).concat(incoming);
+        resetNesting();
+      }
       state.pdfImgCache = {};
-      await ensureFilePreviewLoaded(state.activeFileId);
-      const fp = state.parts.find((p) => p.source_file_id === state.activeFileId) || state.parts[0];
-      state.selectedPartId = fp ? fp.id : null;
-      renderSourceFileSelect();
-      renderPartList();
-      populatePartInspector();
-      fitPdfCanvas();
-      fitCadCanvas();
+      renderUploadedQueueTable();
+      if (state.activeFileId === fileId) await selectSourceFile(fileId, incoming[0]);
+      else renderPartList();
+    } catch (err) {
+      toast(`旋转图纸失败，${err.message}`, true);
+    } finally {
+      rotateBtn.disabled = false;
     }
   });
 
   const btnBoxExtract = document.getElementById("btnToggleBoxExtract");
-  const setBoxExtractMode = (on) => {
-    state.boxExtractMode = on;
-    state.cropDrag = null;
-    btnBoxExtract.classList.toggle("active", on);
-    document.getElementById("cropHintBanner").hidden = !on;
-    document.getElementById("pdfCanvas").style.cursor = on ? "crosshair" : "grab";
-    drawPdfCanvas();
-  };
   btnBoxExtract.addEventListener("click", () => setBoxExtractMode(!state.boxExtractMode));
 
   const pdfCvs = document.getElementById("pdfCanvas");
@@ -2412,6 +2515,7 @@ function bindEvents() {
     if (!p) return;
     flipPartGeometryH(p);
     populatePartInspector();
+    renderPartList();
     drawCadCanvas();
   });
   document.getElementById("btnAddCircleHole").addEventListener("click", () => openHoleModal(null));
@@ -2429,12 +2533,17 @@ function bindEvents() {
   document.getElementById("btnExportPartDxf").addEventListener("click", async () => {
     const p = getSelectedPart();
     if (!p) return;
+    if (p.status !== "confirmed" || p.needs_calibration) {
+      const warning = p.needs_calibration ? "尺寸未经校准" : "零件尚未确认";
+      if (!window.confirm([`「${p.name}」${warning}。`, ...reviewReasons(p), "导出文件仅供核对，不可直接下料。继续导出草稿吗？"].join("\n"))) return;
+    }
     const res = await fetch("/api/export/part-dxf", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ part: p }),
     });
-    if (res.ok) await saveDownloadedResponse(res, `${p.name}.dxf`, "CAD DXF 文件 (*.dxf)", false);
+    if (!res.ok) return showRequestError(res, "单件 DXF 导出失败");
+    await saveDownloadedResponse(res, `${p.name}.dxf`, "CAD DXF 文件 (*.dxf)", false);
   });
 
   for (const [id, field, isNum] of [
@@ -2449,17 +2558,32 @@ function bindEvents() {
       p[field] = isNum ? Math.max(0.1, Number(e.target.value) || 1) : e.target.value;
       if (field === "quantity") p.quantity = Math.max(1, Math.round(p.quantity));
       if (field === "thickness") recalcPartLocal(p);
+      else markPartChanged(p);
+      renderReviewStatus(p);
       updatePartMetricsDisplay(p);
       renderPartList();
     });
   }
   document.getElementById("chkIncludeNesting").addEventListener("change", (e) => {
     const p = getSelectedPart();
-    if (p) p.include_in_nesting = e.target.checked;
+    if (!p) return;
+    p.include_in_nesting = e.target.checked;
+    resetNesting();
+    renderPartList();
   });
 
   const inpW = document.getElementById("inpCalibW");
   const inpH = document.getElementById("inpCalibH");
+  for (const input of [inpW, inpH]) {
+    input.addEventListener("input", () => {
+      const p = getSelectedPart();
+      if (!p || p.needs_calibration) return;
+      p.needs_calibration = true;
+      markPartChanged(p);
+      renderReviewStatus(p);
+      renderPartList();
+    });
+  }
   inpW.addEventListener("input", () => {
     const p = getSelectedPart();
     if (p && document.getElementById("chkLockAspect").checked && p.width_mm > 0) {
@@ -2488,58 +2612,44 @@ function bindEvents() {
     const p = getSelectedPart();
     if (!p) return;
     const tw = Number(inpW.value), th = Number(inpH.value);
-    if (tw > 0.5 && th > 0.5 && p.width_mm > 0 && p.height_mm > 0) {
+    if (Number.isFinite(tw) && Number.isFinite(th) && tw > 0.5 && th > 0.5 && p.width_mm > 0 && p.height_mm > 0) {
       scalePartGeometry(p, tw / p.width_mm, th / p.height_mm);
       populatePartInspector();
       renderPartList();
       fitCadCanvas();
       toast(`已校准为 ${p.width_mm} × ${p.height_mm} mm`);
-    }
+    } else toast("请输入有效的宽度和高度（均需大于 0.5 mm）", true);
   });
 
   document.getElementById("btnIgnorePart").addEventListener("click", () => {
     const p = getSelectedPart();
     if (!p) return;
     p.status = p.status === "ignored" ? "pending" : "ignored";
-    p.include_in_nesting = p.status !== "ignored";
+    resetNesting();
     populatePartInspector();
     renderPartList();
   });
 
   document.getElementById("btnConfirmCurPart").addEventListener("click", async () => {
     const p = getSelectedPart();
-    if (!p) return;
+    if (!p || p.status === "ignored") return;
+    if (p.needs_calibration) return toast("请先应用外形尺寸校准", true);
     p.status = "confirmed";
-    p.include_in_nesting = true;
-    const nextPending = state.parts.find((x) => x.status === "pending");
+    const nextPending = state.parts.find((x) => isIncluded(x) && (x.status !== "confirmed" || x.needs_calibration));
     if (nextPending) {
-      state.selectedPartId = nextPending.id;
-      state.selectedHoleId = null;
-      if (nextPending.source_file_id && nextPending.source_file_id !== state.activeFileId) {
-        state.activeFileId = nextPending.source_file_id;
-        await ensureFilePreviewLoaded(state.activeFileId);
-        renderSourceFileSelect();
-        fitPdfCanvas();
-      }
-      renderPartList();
-      populatePartInspector();
-      fitCadCanvas();
-      drawPdfCanvas();
+      await selectSourceFile(nextPending.source_file_id, nextPending);
       toast("已确认并切至下一零件");
     } else {
       renderPartList();
       populatePartInspector();
-      toast("全部零件均已核对确认！");
+      toast("已确认，所有勾选件均已核对");
     }
   });
 
   document.getElementById("btnConfirmAllAndNest").addEventListener("click", () => {
-    for (const p of state.parts) {
-      if (p.status === "pending") {
-        p.status = "confirmed";
-        p.include_in_nesting = true;
-      }
-    }
+    const selected = state.parts.filter(isIncluded);
+    if (selected.some(needsSingleCheck)) return toast("有零件尚需人工核对，请逐件确认或取消勾选", true);
+    for (const p of selected) p.status = "confirmed";
     renderPartList();
     populatePartInspector();
     runAutoNesting();
@@ -2600,13 +2710,16 @@ function bindEvents() {
       include_in_nesting: true,
       source_file_id: state.activeFileId,
       source_filename: "手动参数化创建",
+      circular_outer: shape === "ring",
       pdf_bbox: null,
       outer,
       holes,
     };
     recalcPartLocal(newP);
     state.parts.push(newP);
+    renderUploadedQueueTable();
     state.selectedPartId = newP.id;
+    state.selectedHoleId = null;
     closeModals();
     renderPartList();
     populatePartInspector();
@@ -2827,24 +2940,37 @@ function bindEvents() {
         const ix1 = (Math.max(startX, curX) - state.pdfView.tx) / (state.pdfView.scale * img.width);
         const iy1 = (Math.max(startY, curY) - state.pdfView.ty) / (state.pdfView.scale * img.height);
         toast("正在提取框选区域的 CAD 轮廓...");
-        const res = await fetch(`/api/session/${state.sessionId}/file/${state.activeFileId}/extract-region`, {
+        const { sessionId, activeFileId, pdfImgCache } = state;
+        const res = await fetch(`/api/session/${sessionId}/file/${activeFileId}/extract-region`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ crop_bbox: [ix0, iy0, ix1, iy1] }),
+          body: JSON.stringify({ crop_bbox: [ix0, iy0, ix1, iy1].map((v) => Math.max(0, Math.min(1, v))) }),
         });
-        if (res.ok) {
+        if (!res.ok) await showRequestError(res, "框选提取失败");
+        else {
           const data = await res.json();
+          if (sessionId !== state.sessionId || activeFileId !== state.activeFileId || pdfImgCache !== state.pdfImgCache) {
+            return toast("原图已切换，已取消本次框选", true);
+          }
           if (data.parts && data.parts.length) {
+            const added = [];
             for (const np of data.parts) {
+              if (alreadyExtracted(np)) continue;
               np.name = `框选零件-${state.parts.length + 1}`;
               state.parts.push(np);
+              added.push(np);
             }
-            state.selectedPartId = data.parts[0].id;
+            if (!added.length) return toast("该区域已有候选件。如需替换，请先忽略旧件再框选", true);
+            state.selectedPartId = added[0].id;
+            state.selectedHoleId = null;
+            resetNesting();
+            renderUploadedQueueTable();
             renderPartList();
             populatePartInspector();
             fitCadCanvas();
             drawPdfCanvas();
-            toast(`成功提取 ${data.parts.length} 个零件`);
+            const skipped = data.parts.length - added.length;
+            toast(`新增 ${added.length} 个候选件${skipped ? `，跳过 ${skipped} 个疑似重复件` : ""}`);
           } else {
             toast("框选区域未检出闭合轮廓", true);
           }
@@ -2874,23 +3000,26 @@ function bindEvents() {
   // Step 3 Exports & Auto-Import to Quotation
   document.getElementById("btnExportSheetDxf").addEventListener("click", async () => {
     const g = getActiveGroup();
-    if (!g) return;
+    if (!g) return toast("请先完成排版", true);
     const res = await fetch("/api/export/sheet-dxf", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ group: g, parts: state.parts }),
     });
-    if (res.ok) await saveDownloadedResponse(res, `钢板排版_${g.group_key}.dxf`, "CAD DXF 文件 (*.dxf)", false);
+    if (!res.ok) return showRequestError(res, "整板 DXF 导出失败");
+    await saveDownloadedResponse(res, `钢板排版_${g.group_key}.dxf`, "CAD DXF 文件 (*.dxf)", false);
   });
 
   document.getElementById("btnExportNestingXlsx").addEventListener("click", async () => {
+    if (!checkReadyForProcessing()) return;
     const title = state.taskTitle || "钢板套料任务";
     const res = await fetch("/api/export/nesting-xlsx", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ task_title: title, parts: state.parts, groups: state.nestGroups }),
     });
-    if (res.ok) await saveDownloadedResponse(res, `排版与零件汇总_${title}.xlsx`, "Excel 工作簿 (*.xlsx)", true);
+    if (!res.ok) return showRequestError(res, "排版明细导出失败");
+    await saveDownloadedResponse(res, `排版与零件汇总_${title}.xlsx`, "Excel 工作簿 (*.xlsx)", true);
   });
 
   document.getElementById("btnAutoImportToQuote").addEventListener("click", generateQuotationFromNesting);

@@ -18,10 +18,12 @@ from pydantic import BaseModel
 from cad_importers import (
     SUPPORTED_EXTENSIONS,
     expand_zip_files,
+    extract_parts_from_dwg,
     extract_parts_from_dxf,
     extract_parts_from_image_bytes,
     find_dwg_converter,
     parse_single_drawing_file,
+    read_pdf_page,
 )
 from database import (
     amount_to_rmb_upper,
@@ -58,7 +60,8 @@ from excel_exporter import (
     export_quotation_xlsx,
 )
 from nester import auto_nest_parts
-from pdf_extractor import compute_part_metrics, extract_parts_from_pdf, render_pdf_page_png
+from part_review import check_placements, reviewed_parts
+from pdf_extractor import compute_part_metrics
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 BUNDLE_DIR = getattr(sys, "_MEIPASS", BASE_DIR)
@@ -203,6 +206,7 @@ def _serialize_session(s: Dict[str, Any]) -> Dict[str, Any]:
                 "file_id": fid,
                 "filename": f["filename"],
                 "file_type": f["file_type"],
+                "preview_only": f.get("preview_only", False),
                 "page_index": f.get("page_index", 0),
                 "rotation": rot,
                 "detected_scale_label": f.get("detected_scale_label", "1:1"),
@@ -245,6 +249,7 @@ def _ingest_files_into_session(
                 entry_parts = ent.pop("parts", [])
                 s["files"].append(ent)
                 s["parts"].extend(entry_parts)
+                s["nesting"] = {}
     finally:
         shutil.rmtree(tmp_zip_dir, ignore_errors=True)
 
@@ -348,6 +353,22 @@ def get_file_preview(sid: str, fid: str, rotation: int = Query(0)) -> Response:
     raise HTTPException(status_code=404, detail="预览图文件不存在")
 
 
+def _reextract(entry, rotation, crop=None):
+    path, name, kind = entry["source_path"], entry["filename"], entry["file_type"]
+    if kind == "PDF":
+        return read_pdf_page(path, name, entry.get("page_index", 0), rotation, crop)
+    if kind == "DWG":
+        return extract_parts_from_dwg(path, name, crop_bbox_norm=crop, rotation=rotation)
+    if kind == "DXF":
+        res, png = extract_parts_from_dxf(path, name, crop_bbox_norm=crop, rotation=rotation)
+    else:
+        # For images the normalized preview itself is the source. Only apply the delta.
+        with open(path, "rb") as source:
+            delta = (rotation - entry.get("rotation", 0)) % 360
+            res, png = extract_parts_from_image_bytes(source.read(), name, delta, crop)
+    return res, png, f"{kind} 识别 {len(res['parts'])} 个候选件"
+
+
 @app.post("/api/session/{sid}/file/{fid}/rotate")
 def rotate_drawing_file(sid: str, fid: str, req: RotateFileRequest) -> Dict[str, Any]:
     s = _ensure_session(sid)
@@ -355,41 +376,24 @@ def rotate_drawing_file(sid: str, fid: str, req: RotateFileRequest) -> Dict[str,
     if not f_ent:
         raise HTTPException(status_code=404, detail="未找到该图纸")
 
+    if req.delta_deg % 90:
+        raise HTTPException(status_code=400, detail="仅支持按 90° 的整数倍旋转")
     new_rot = (int(f_ent.get("rotation", 0)) + req.delta_deg) % 360
-    f_ent["rotation"] = new_rot
-    ftype = f_ent["file_type"]
-    src_path = f_ent["source_path"]
-    p_idx = int(f_ent.get("page_index", 0))
-
-    new_parts: List[Dict[str, Any]] = []
-    if ftype == "PDF":
-        res = extract_parts_from_pdf(src_path, filename=f_ent["filename"], rotation=new_rot, page_index=p_idx)
-        png_bytes = render_pdf_page_png(src_path, rotation=new_rot, dpi=160, page_index=p_idx)
-        if not res["parts"]:
-            res, _ = extract_parts_from_image_bytes(png_bytes, filename=f_ent["filename"])
-        with open(f_ent["preview_png_path"], "wb") as f:
-            f.write(png_bytes)
-        f_ent["detected_scale_label"] = res["detected_scale_label"]
-        new_parts = res["parts"]
-    elif ftype in ("IMG", "DWG"):
-        raw = open(src_path, "rb").read() if ftype == "IMG" else open(f_ent["preview_png_path"], "rb").read()
-        rot_step = req.delta_deg if ftype == "DWG" else new_rot
-        res, norm_png = extract_parts_from_image_bytes(raw, filename=f_ent["filename"], rotation=rot_step)
-        with open(f_ent["preview_png_path"], "wb") as f:
-            f.write(norm_png)
-        new_parts = res["parts"]
-    elif ftype == "DXF":
-        res, png_bytes = extract_parts_from_dxf(src_path, filename=f_ent["filename"])
-        with open(f_ent["preview_png_path"], "wb") as f:
-            f.write(png_bytes)
-        new_parts = res["parts"]
+    res, png, note = _reextract(f_ent, new_rot)
+    with open(f_ent["preview_png_path"], "wb") as f:
+        f.write(png)
+    f_ent.update(rotation=new_rot, detected_scale_label=res["detected_scale_label"],
+                 parse_note=note, preview_only=res.get("preview_only", False))
+    s["nesting"] = {}
+    new_parts = res["parts"]
 
     for pt in new_parts:
         pt["source_file_id"] = fid
         pt["source_filename"] = f_ent["filename"]
 
     # Replace parts belonging to this file_id, keeping parts from other files in the batch intact!
-    kept = [p for p in s["parts"] if p.get("source_file_id") != fid]
+    kept = [p for p in s["parts"] if p.get("source_file_id") != fid
+            or p.get("source_filename") == "手动参数化创建"]
     s["parts"] = kept + new_parts
     return _serialize_session(s)
 
@@ -401,27 +405,14 @@ def extract_region_from_file(sid: str, fid: str, req: RegionExtractRequest) -> D
     if not f_ent:
         raise HTTPException(status_code=404, detail="未找到该图纸")
 
-    ftype = f_ent["file_type"]
-    src_path = f_ent["source_path"]
-    rot = int(f_ent.get("rotation", 0))
-    p_idx = int(f_ent.get("page_index", 0))
-
-    if ftype == "PDF":
-        res = extract_parts_from_pdf(
-            src_path,
-            filename=f_ent["filename"],
-            rotation=rot,
-            crop_bbox_norm=req.crop_bbox,
-            page_index=p_idx,
-        )
-        if not res["parts"] and os.path.isfile(f_ent["preview_png_path"]):
-            raw_png = open(f_ent["preview_png_path"], "rb").read()
-            res, _ = extract_parts_from_image_bytes(raw_png, filename=f_ent["filename"], crop_bbox_norm=req.crop_bbox)
-    elif ftype == "DXF":
-        res, _ = extract_parts_from_dxf(src_path, filename=f_ent["filename"], crop_bbox_norm=req.crop_bbox)
-    else:
-        raw_png = open(f_ent["preview_png_path"], "rb").read()
-        res, _ = extract_parts_from_image_bytes(raw_png, filename=f_ent["filename"], crop_bbox_norm=req.crop_bbox)
+    if len(req.crop_bbox) != 4 or any(not 0 <= v <= 1 for v in req.crop_bbox):
+        raise HTTPException(status_code=400, detail="请在原图范围内框选")
+    x0, y0, x1, y1 = req.crop_bbox
+    if x0 == x1 or y0 == y1:
+        raise HTTPException(status_code=400, detail="框选区域过小")
+    res, _, _ = _reextract(f_ent, int(f_ent.get("rotation", 0)), req.crop_bbox)
+    if res.get("preview_only"):
+        raise HTTPException(status_code=400, detail="DWG 缩略图仅供预览，请配置转换器或导入 DXF")
 
     for pt in res["parts"]:
         pt["source_file_id"] = fid
@@ -494,10 +485,20 @@ def api_delete_task(task_id: str) -> Dict[str, Any]:
 # Module 3 & 4: Nesting, DXF Exports & Standard Excel (.xlsx) Export
 # =========================================================================
 
+def _checked_parts(parts, groups=None, *, single_group=False):
+    try:
+        selected = reviewed_parts(parts)
+        if groups is not None:
+            check_placements(selected, groups, single_group=single_group)
+        return selected
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @app.post("/api/nest")
 def run_nesting(req: NestRequest) -> Dict[str, Any]:
     return auto_nest_parts(
-        parts=req.parts,
+        parts=_checked_parts(req.parts),
         sheet_width=req.sheet_width,
         sheet_height=req.sheet_height,
         margin=req.margin,
@@ -520,7 +521,8 @@ def export_part_dxf_endpoint(req: ExportPartDxfRequest) -> Response:
 
 @app.post("/api/export/sheet-dxf")
 def export_sheet_dxf_endpoint(req: ExportSheetDxfRequest) -> Response:
-    parts_by_id = {p["id"]: p for p in req.parts}
+    selected = _checked_parts(req.parts, [req.group], single_group=True)
+    parts_by_id = {p["id"]: p for p in selected}
     dxf_bytes = export_nested_sheets_dxf(req.group, parts_by_id)
     gkey = req.group.get("group_key", "nesting")
     safe_name = urllib.parse.quote(f"排版结果_{gkey}.dxf")
@@ -533,7 +535,8 @@ def export_sheet_dxf_endpoint(req: ExportSheetDxfRequest) -> Response:
 
 @app.post("/api/export/nesting-xlsx")
 def export_nesting_xlsx_endpoint(req: ExportNestingXlsxRequest) -> Response:
-    xlsx_bytes = export_nesting_bom_xlsx(req.task_title, req.parts, req.groups)
+    selected = _checked_parts(req.parts, req.groups)
+    xlsx_bytes = export_nesting_bom_xlsx(req.task_title, selected, req.groups)
     safe_name = urllib.parse.quote(f"排版与零件汇总_{req.task_title}.xlsx")
     return Response(
         content=xlsx_bytes,
@@ -586,7 +589,9 @@ def api_generate_quote_from_nesting(req: GenerateQuoteFromNestingRequest) -> Dic
     total_gross_kg = 0.0
     total_net_kg = 0.0
 
-    parts_by_id = {p["id"]: p for p in req.parts}
+    # Net-weight quotations can be generated without a layout.
+    active_parts = _checked_parts(req.parts, req.groups if req.groups or weight_mode == "gross" else None)
+    parts_by_id = {p["id"]: p for p in active_parts}
     for g in req.groups:
         gkey = g.get("group_key", "")
         sw = float(g.get("sheet_width", 6000))
@@ -610,10 +615,6 @@ def api_generate_quote_from_nesting(req: GenerateQuoteFromNestingRequest) -> Dic
             raw_ratio = sheet_kg / placed_net_kg
             group_gross_factor[gkey] = min(1.65, max(1.03, raw_ratio))
 
-    active_parts = [
-        p for p in req.parts if p.get("status") != "ignored" and p.get("include_in_nesting", True)
-    ]
-
     quote_items: List[Dict[str, Any]] = []
     for idx, p in enumerate(active_parts, 1):
         mat = str(p.get("material") or "Q235B").upper()
@@ -624,7 +625,9 @@ def api_generate_quote_from_nesting(req: GenerateQuoteFromNestingRequest) -> Dic
         holes_cnt = len(p.get("holes") or [])
         pierces = 1 + holes_cnt
 
-        mat_kg_price = float(mat_prices.get(mat, mat_prices.get("Q235B", 4.3)))
+        if mat not in mat_prices:
+            raise HTTPException(status_code=400, detail=f"报价模板缺少 {mat} 单价，请核对材质或补充价格")
+        mat_kg_price = float(mat_prices[mat])
         gkey = f"{p.get('material')}_{thk:g}mm"
         if weight_mode == "gross" and gkey in group_gross_factor:
             eff_wt = net_wt * group_gross_factor[gkey]

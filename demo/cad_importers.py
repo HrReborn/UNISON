@@ -12,12 +12,13 @@ import zipfile
 from typing import Any, Dict, List, Optional, Tuple
 
 import ezdxf
-from ezdxf import path as ezdxf_path
+from ezdxf import path as ezdxf_path, units
 import numpy as np
 import pymupdf
-from PIL import Image, ImageDraw, ImageFilter, ImageOps
+from PIL import Image, ImageDraw, ImageOps
+from shapely import STRtree
 from shapely.geometry import LineString, MultiPolygon, Polygon, box
-from shapely.ops import polygonize, unary_union
+from shapely.ops import polygonize_full, unary_union
 
 from database import get_setting
 from pdf_extractor import (
@@ -52,25 +53,47 @@ SKIP_DXF_TYPES = {
 }
 
 
+def _dxf_units(unit_code: int) -> Tuple[float, str, bool]:
+    """Normalize model-space coordinates before applying any tolerance in mm."""
+    if unit_code > 0:
+        try:
+            factor = units.conversion_factor(unit_code, units.MM)
+            label = "DXF 1:1 (mm)" if unit_code == units.MM else f"DXF {units.decode(unit_code)} → mm (×{factor:g})"
+            return factor, label, True
+        except (ValueError, TypeError, IndexError):
+            pass
+    return 1.0, "DXF 单位未知，暂按 mm（请校准）", False
+
+
 def extract_parts_from_dxf(
     dxf_path: str,
     filename: Optional[str] = None,
     crop_bbox_norm: Optional[List[float]] = None,
+    rotation: int = 0,
 ) -> Tuple[Dict[str, Any], bytes]:
     """
-    Parse AutoCAD DXF (1:1 mm) into closed single-part outer contours + inner holes,
-    and render a clean visual preview PNG for the left dual-screen viewer.
+    Extract in mm. Apply the clockwise preview rotation to the same coordinates
+    used for region selection and part geometry, always from the original file.
     """
     fname = filename or os.path.basename(dxf_path)
     doc = ezdxf.readfile(dxf_path)
     msp = doc.modelspace()
+    factor, scale_label, known_units = _dxf_units(doc.units)
+    angle = math.radians(-rotation % 360)
+    c, s = math.cos(angle) * factor, math.sin(angle) * factor
+    layers = {layer.dxf.name.upper(): layer for layer in doc.layers}
 
     texts: List[str] = []
     raw_lines: List[LineString] = []
     closed_polys: List[Polygon] = []
+    native_circles: Dict[Polygon, Tuple[float, float, float]] = {}
+    review: set[str] = set()
     preview_polylines: List[List[Tuple[float, float]]] = []
 
-    def process_entity(ent: Any) -> None:
+    def to_mm(v: Any) -> Tuple[float, float]:
+        return round(c * v.x - s * v.y, 3), round(s * v.x + c * v.y, 3)
+
+    def process_entity(ent: Any, block_layer: str = "0", block_type: str = "CONTINUOUS") -> None:
         dxftype = ent.dxftype()
         if dxftype in ("TEXT", "MTEXT"):
             try:
@@ -81,50 +104,63 @@ def extract_parts_from_dxf(
                 pass
             return
 
-        if dxftype == "INSERT":
-            try:
-                for sub in ent.virtual_entities():
-                    process_entity(sub)
-            except Exception:
-                pass
+        if dxftype in SKIP_DXF_TYPES or ent.dxf.get("invisible", 0):
             return
 
-        if dxftype in SKIP_DXF_TYPES:
+        layer = ent.dxf.layer.upper()
+        if layer == "0":
+            layer = block_layer
+        layer_def = layers.get(layer)
+        if layer_def is not None and (layer_def.is_off() or layer_def.is_frozen()):
             return
-
-        ltype = str(getattr(ent.dxf, "linetype", "") or "").upper()
-        layer = str(getattr(ent.dxf, "layer", "") or "").upper()
+        ltype = ent.dxf.linetype.upper()
+        if ltype == "BYLAYER" and layer_def is not None:
+            ltype = layer_def.dxf.linetype.upper()
+        elif ltype == "BYBLOCK":
+            ltype = block_type
         if any(sk in ltype for sk in SKIP_LINETYPES) or any(
-            sk in layer for sk in ("DIM", "TEXT", "CENTER", "AXIS", "BORDER", "TITLE", "FRAME", "标注", "中心线", "图框")
+            sk in layer for sk in ("DIM", "TEXT", "CENTER", "AXIS", "BORDER", "TITLE", "FRAME", "SAFE_MARGIN", "标注", "中心线", "图框")
         ):
             return
 
-        if dxftype == "CIRCLE":
-            c = ent.dxf.center
-            r = float(ent.dxf.radius)
-            if r > 0.4:
-                pts = [(c.x + r * math.cos(2 * math.pi * i / 64), c.y + r * math.sin(2 * math.pi * i / 64)) for i in range(65)]
-                poly = Polygon(pts)
-                if poly.is_valid and poly.area > 1.0:
-                    closed_polys.append(poly)
-                raw_lines.append(LineString(pts))
-                preview_polylines.append(pts)
+        if dxftype == "INSERT":
+            inserts = ent.multi_insert() if ent.mcount > 1 else (ent,)
+            for insert in inserts:
+                for sub in insert.virtual_entities():
+                    process_entity(sub, layer, ltype)
             return
 
         try:
-            p = ezdxf_path.make_path(ent)
-            pts = [(round( float(v.x), 3), round(float(v.y), 3)) for v in p.flattening(distance=0.35)]
-            if len(pts) >= 2:
-                preview_polylines.append(pts)
-                if math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) <= 0.5 and len(pts) >= 4:
-                    poly = Polygon(pts)
-                    if not poly.is_valid:
-                        poly = poly.buffer(0)
-                    if isinstance(poly, Polygon) and poly.area > 4.0:
-                        closed_polys.append(poly)
-                raw_lines.append(LineString(pts))
-        except Exception:
-            pass
+            if dxftype == "CIRCLE":
+                # WCS vertices respect mirrored block references. Include all
+                # four extrema. Thin rings are sensitive to outer-area error.
+                radius = abs(ent.dxf.radius) * factor
+                if radius <= 0:
+                    return
+                n = min(4096, max(64, 4 * math.ceil(math.pi / 4 * math.sqrt(radius / 0.002))))
+                vertices = ent.vertices(i * 360.0 / n for i in range(n + 1))
+            elif dxftype == "ARC":
+                vertices = ent.flattening(0.01 / factor)
+            else:
+                vertices = ezdxf_path.make_path(ent).flattening(distance=0.01 / factor)
+            pts = [to_mm(v) for v in vertices]
+        except (TypeError, ValueError, ezdxf.DXFError):
+            review.add("存在无法转换的 CAD 实体，请核对轮廓和孔位")
+            return
+        if len(pts) < 2:
+            return
+        preview_polylines.append(pts)
+        if pts[0] != pts[-1]:
+            raw_lines.append(LineString(pts))
+        elif len(pts) >= 4:
+            poly = Polygon(pts)
+            if poly.is_valid:
+                closed_polys.append(poly)
+                if dxftype == "CIRCLE" and abs(ent.dxf.extrusion.z) == 1:
+                    cx, cy = to_mm(ent.ocs().to_wcs(ent.dxf.center))
+                    native_circles[poly] = (cx, cy, radius * 2)
+            else:
+                review.add("已跳过无效的闭合轮廓，请核对零件完整性")
 
     for entity in msp:
         process_entity(entity)
@@ -140,7 +176,7 @@ def extract_parts_from_dxf(
         empty_img.save(buf, format="PNG")
         return {
             "filename": fname,
-            "detected_scale_label": "DXF 1:1 (mm)",
+            "detected_scale_label": scale_label,
             "parts": [],
         }, buf.getvalue()
 
@@ -191,71 +227,43 @@ def extract_parts_from_dxf(
         dy0 = v_miny + (img_h - py1 - off_y) / scale_px
         crop_geom = box(min(dx0, dx1), min(dy0, dy1), max(dx0, dx1), max(dy0, dy1))
 
-    # Polygonize all DXF curves
-    candidates: List[Polygon] = list(closed_polys)
+    # Keep native closed boundaries intact. Noding these together with stray
+    # construction lines can split one plate into several fictitious parts.
     if raw_lines:
-        active_lines = (
-            [ln for ln in raw_lines if crop_geom.buffer(2.0).intersects(ln)]
-            if crop_geom is not None
-            else raw_lines
-        )
-        if active_lines:
-            merged = unary_union(active_lines)
-            for p in polygonize(merged):
-                if p.is_valid and p.area > 4.0:
-                    candidates.append(p)
+        # polygonize emits each enclosed face, including those inside holes.
+        # Match endpoints first. Crossing a dimension must not split a profile.
+        faces, cuts, dangles, invalid = polygonize_full(raw_lines)
+        closed_polys.extend(Polygon(p.exterior) for p in faces.geoms if p.is_valid)
+        if not (cuts.is_empty and dangles.is_empty and invalid.is_empty):
+            review.add("图中存在未闭合或无效的线段，请核对外形和孔位")
 
-    shells: List[Polygon] = []
-    for p in candidates:
-        if crop_geom is not None and not crop_geom.buffer(2.0).contains(p.representative_point()):
-            continue
-        sh = Polygon(p.exterior)
-        if not sh.is_valid:
-            sh = sh.buffer(0)
-        if isinstance(sh, Polygon) and sh.area > 4.0:
-            # Skip giant drawing frame if multiple inner parts exist
-            shells.append(sh)
-            for intr in p.interiors:
-                ip = Polygon(intr)
-                if ip.is_valid and ip.area > 4.0:
-                    shells.append(ip)
-
-    shells.sort(key=lambda g: g.area, reverse=True)
-    # Remove giant sheet border frame if it encloses multiple disjoint sub-parts and spans >85% of drawing
-    if len(shells) >= 3 and crop_geom is None:
-        top_b = shells[0].bounds
-        if (top_b[2] - top_b[0]) > span_w * 0.88 and (top_b[3] - top_b[1]) > span_h * 0.88:
-            # Check if there are substantial parts inside that aren't concentric circles
-            if _detect_circle(shells[0]) is None and shells[1].area < shells[0].area * 0.45:
-                shells = shells[1:]
-
-    # Deduplicate IoU > 0.90
-    unique_polys: List[Polygon] = []
-    for p in shells:
-        dup = False
-        for q in unique_polys:
-            if abs(p.area - q.area) / max(p.area, q.area) < 0.08:
-                inter = p.intersection(q).area
-                ua = p.area + q.area - inter
-                if ua > 0 and inter / ua > 0.88:
-                    dup = True
-                    break
-        if not dup:
-            unique_polys.append(p)
-
+    # A plate with several small holes can span the whole drawing, just like
+    # a border. Filter named frame layers above, never drop a shell by size.
+    region = crop_geom.buffer(0.5) if crop_geom is not None else None
+    shells = [p for p in closed_polys if p.area >= 0.01 and (region is None or region.covers(p))]
+    shells.sort(key=lambda p: p.area, reverse=True)
+    tree = STRtree(shells)
     outer_polys: List[Polygon] = []
     children_map: Dict[int, List[Polygon]] = {}
-    for p in unique_polys:
-        parent_idx = None
-        best_area = float("inf")
-        for idx, op in enumerate(outer_polys):
-            if op.area > p.area * 1.04 and op.buffer(0.8).contains(p.representative_point()):
-                if op.buffer(0.8).intersection(p).area / p.area > 0.88 and op.area < best_area:
-                    best_area = op.area
-                    parent_idx = idx
-        if parent_idx is not None:
-            children_map.setdefault(parent_idx, []).append(p)
+    # Even nesting depths are solids, odd depths are holes. An area ratio
+    # cannot distinguish coincident duplicates from closely spaced thin rings.
+    solids: Dict[int, int] = {}
+    accepted: set[int] = set()
+    for idx, p in enumerate(shells):
+        neighbors = [j for j in tree.query(p, predicate="intersects") if j in accepted]
+        containers = [j for j in neighbors if shells[j].contains(p)]
+        if any(shells[j].equals(p) for j in containers):
+            continue
+        accepted.add(idx)
+        parent = max((j for j in containers if shells[j].contains_properly(p)), default=None)
+        if len(containers) != len(neighbors) or (containers and parent != max(containers)):
+            review.add("轮廓相交或相切，请核对切割边界")
+        if len(containers) > 1:
+            review.add("存在多层嵌套轮廓，请核对孔与独立零件")
+        if parent in solids:
+            children_map.setdefault(solids[parent], []).append(p)
         else:
+            solids[idx] = len(outer_polys)
             outer_polys.append(p)
 
     parts = _build_part_objects_from_polygons(
@@ -270,11 +278,17 @@ def extract_parts_from_dxf(
             round(dxf_to_px(maxx, miny)[0] / img_w, 4),
             round(dxf_to_px(maxx, miny)[1] / img_h, 4),
         ],
-        scale_label="DXF 1:1 (mm)",
+        scale_label=scale_label,
+        native_circles=native_circles,
     )
+    for part in parts:
+        part["review_reasons"].extend(sorted(review))
+        if not known_units:
+            part["needs_calibration"] = True
+            part["review_reasons"].append("图纸单位未定义或不受支持，请按已知尺寸校准")
     return {
         "filename": fname,
-        "detected_scale_label": "DXF 1:1 (mm)",
+        "detected_scale_label": scale_label,
         "parts": parts,
     }, png_bytes
 
@@ -338,6 +352,28 @@ def _binary_mask_to_shapely_polygons(mask: np.ndarray) -> List[Polygon]:
     return []
 
 
+def _raster_ink_mask(gray: Image.Image) -> np.ndarray:
+    """Separate ink from the page without sealing gaps across missing pixels."""
+    arr = np.asarray(gray)
+    background = float(np.median(np.concatenate([arr[0], arr[-1], arr[:, 0], arr[:, -1]])))
+    if background >= 127:
+        arr = np.asarray(ImageOps.invert(gray))
+        background = 255 - background
+    # Otsu's threshold belongs to the lower class. Including it can turn
+    # gray paper into a solid plate, even if the only other pixel is dust.
+    mask = arr > max(background + 12, _otsu_threshold(arr))
+
+    # Pixel boxes touching at just one corner are disconnected in GEOS.
+    # Join diagonal neighbours only, preserving actual breaks in open lines.
+    left, right = mask[:-1, :-1], mask[:-1, 1:]
+    below_left, below_right = mask[1:, :-1], mask[1:, 1:]
+    add_right = left & below_right & ~right & ~below_left
+    add_left = right & below_left & ~left & ~below_right
+    right |= add_right
+    left |= add_left
+    return mask
+
+
 def extract_parts_from_image_bytes(
     image_bytes: bytes,
     filename: str,
@@ -364,101 +400,69 @@ def extract_parts_from_image_bytes(
     if crop_bbox_norm and len(crop_bbox_norm) == 4:
         nx0, ny0, nx1, ny1 = crop_bbox_norm
         rx0 = int(max(0, min(orig_w - 2, min(nx0, nx1) * orig_w)))
-        rx1 = int(max(rx0 + 4, min(orig_w, max(nx0, nx1) * orig_w)))
+        rx1 = int(min(orig_w, max(rx0 + 4, max(nx0, nx1) * orig_w)))
         ry0 = int(max(0, min(orig_h - 2, min(ny0, ny1) * orig_h)))
-        ry1 = int(max(ry0 + 4, min(orig_h, max(ny0, ny1) * orig_h)))
+        ry1 = int(min(orig_h, max(ry0 + 4, max(ny0, ny1) * orig_h)))
 
     work_img = img.crop((rx0, ry0, rx1, ry1))
     cw, ch = work_img.size
 
-    # Resize working copy to max ~800 px for fast morphological closing & clean line sealing
+    # Bound the number of pixels sent to GEOS without enlarging tiny crops.
     max_side = 800.0
     work_scale = min(1.0, max_side / max(cw, ch))
-    sw = max(16, int(round(cw * work_scale)))
-    sh = max(16, int(round(ch * work_scale)))
+    sw = max(1, int(round(cw * work_scale)))
+    sh = max(1, int(round(ch * work_scale)))
     small_gray = work_img.resize((sw, sh), Image.Resampling.BILINEAR).convert("L")
 
-    # Morphological closing on foreground ink: first detect background brightness from border pixels
-    arr = np.array(small_gray, dtype=np.uint8)
-    border_pixels = np.concatenate([arr[0, :], arr[-1, :], arr[:, 0], arr[:, -1]])
-    bg_is_light = float(np.median(border_pixels)) >= 127.0
-
-    # Convert so foreground (ink/lines or dark object) is bright (high value)
-    inv_img = ImageOps.invert(small_gray) if bg_is_light else small_gray
-    # Morphological closing (MaxFilter 3 -> MinFilter 3) bridges 1px broken scan lines!
-    closed_img = inv_img.filter(ImageFilter.MaxFilter(3)).filter(ImageFilter.MinFilter(3))
-    fg_arr = np.array(closed_img, dtype=np.uint8)
-    thr = max(35, min(220, _otsu_threshold(fg_arr)))
-    fg_mask = fg_arr >= thr
-
-    # Clear 2px outer border so edge scan artifacts don't fuse everything to image frame
-    fg_mask[:2, :] = False
-    fg_mask[-2:, :] = False
-    fg_mask[:, :2] = False
-    fg_mask[:, -2:] = False
-
-    fg_polys = _binary_mask_to_shapely_polygons(fg_mask)
+    fg_polys = _binary_mask_to_shapely_polygons(_raster_ink_mask(small_gray))
     min_area_px = max(80.0, sw * sh * 0.002)
-    fg_polys = [p for p in fg_polys if p.area >= min_area_px]
-    fg_polys.sort(key=lambda g: g.area, reverse=True)
-
-    # Distinguish Line-Drawing vs Solid Silhouette:
-    # In a line-drawing (black outline on white paper), `p` is a thin stroke ribbon whose interior rings
-    # enclose the actual white part interior (and inner holes are nested stroke islands inside that interior)!
-    extracted_outers: List[Polygon] = []
-    extracted_holes: Dict[int, List[Polygon]] = {}
-
-    for p in fg_polys[:8]:
+    candidates: List[Tuple[Polygon, bool, List[Polygon]]] = []
+    for p in fg_polys:
+        if p.area < 20:
+            continue
         minx, miny, maxx, maxy = p.bounds
         bw, bh = maxx - minx, maxy - miny
+        # A crop boundary must not become a synthetic cutting edge.
+        if minx <= 0 or miny <= 0 or maxx >= sw or maxy >= sh:
+            continue
         # Skip full-page outer frame if not cropping
         if not crop_bbox_norm and bw > sw * 0.90 and bh > sh * 0.90 and len(p.interiors) >= 1:
             continue
 
         fill_density = p.area / max(1.0, bw * bh)
-        largest_interior = (
-            max((Polygon(intr) for intr in p.interiors), key=lambda g: g.area)
-            if len(p.interiors) > 0
-            else None
-        )
-
-        if largest_interior is not None and fill_density < 0.35 and largest_interior.area > p.area * 0.45:
-            # Line-drawing mode! The enclosed interior ring IS the part's outer boundary!
-            part_shell = largest_interior.simplify(1.2, preserve_topology=True)
-            if isinstance(part_shell, Polygon) and part_shell.area >= min_area_px:
-                o_idx = len(extracted_outers)
-                extracted_outers.append(part_shell)
-                # Any other smaller foreground stroke loops strictly inside `part_shell` are inner holes!
-                holes_for_part = []
-                for other_fg in fg_polys:
-                    if other_fg is p:
-                        continue
-                    if part_shell.contains(other_fg.representative_point()) and other_fg.area < part_shell.area * 0.85:
-                        # Use its inner loop or outer shell
-                        h_poly = (
-                            max((Polygon(i) for i in other_fg.interiors), key=lambda g: g.area)
-                            if len(other_fg.interiors) > 0
-                            else Polygon(other_fg.exterior)
-                        )
-                        h_poly = h_poly.simplify(1.0, preserve_topology=True)
-                        if isinstance(h_poly, Polygon) and h_poly.area >= 20.0:
-                            holes_for_part.append(h_poly)
-                extracted_holes[o_idx] = holes_for_part
+        interiors = [Polygon(ring) for ring in p.interiors]
+        largest = max(interiors, key=lambda g: g.area, default=None)
+        if largest is None and (fill_density < 0.35 or min(bw, bh) <= 6):
+            # A sparse, open stroke or a single ruler line has no inside.
+            continue
+        outlined = largest is not None and fill_density < 0.35 and largest.area > p.area * 0.45
+        if outlined:
+            shell = largest
+            holes = []
         else:
-            # Solid silhouette mode! `p.exterior` is outer contour, `p.interiors` are holes!
-            part_shell = Polygon(p.exterior).simplify(1.2, preserve_topology=True)
-            if isinstance(part_shell, Polygon) and part_shell.area >= min_area_px:
-                o_idx = len(extracted_outers)
-                extracted_outers.append(part_shell)
-                holes_for_part = []
-                for intr in p.interiors:
-                    hp = Polygon(intr).simplify(1.0, preserve_topology=True)
-                    if isinstance(hp, Polygon) and hp.area >= 20.0:
-                        holes_for_part.append(hp)
-                extracted_holes[o_idx] = holes_for_part
+            shell = Polygon(p.exterior)
+            holes = [h.simplify(1.0) for h in interiors if h.area >= 20]
+        if shell.area >= 20:
+            candidates.append((shell.simplify(1.0), outlined, holes))
+
+    # An outlined plate can contain holes drawn with more ink than the
+    # outer stroke. Sort by enclosed area and assign each component once.
+    extracted_outers: List[Polygon] = []
+    extracted_holes: Dict[int, List[Polygon]] = {}
+    outlines: List[int] = []
+    for shell, outlined, holes in sorted(candidates, key=lambda c: c[0].area, reverse=True):
+        parent = next((i for i in outlines if extracted_outers[i].contains_properly(shell)), None)
+        if parent is not None:
+            extracted_holes[parent].append(shell)
+        elif shell.area >= min_area_px and len(extracted_outers) < 6:
+            idx = len(extracted_outers)
+            extracted_outers.append(shell)
+            extracted_holes[idx] = holes
+            if outlined:
+                outlines.append(idx)
 
     meta = _parse_metadata_from_text_and_filename("", filename)
-    # Default pixel-to-mm scale (~0.5 mm/px -> 400px = 200mm; operator confirms/calibrates exact W×H in Step 2!)
+    # Display-only estimate. Raster pixels do not establish the real scale.
     px_to_mm = (1.0 / work_scale) * 0.35
 
     def _img_bbox_norm(minx: float, miny: float, maxx: float, maxy: float) -> List[float]:
@@ -474,7 +478,7 @@ def extract_parts_from_image_bytes(
         ]
 
     parts = _build_part_objects_from_polygons(
-        outer_polys=extracted_outers[:6],
+        outer_polys=extracted_outers,
         children_map=extracted_holes,
         meta=meta,
         scale_to_mm=px_to_mm,
@@ -482,6 +486,9 @@ def extract_parts_from_image_bytes(
         to_norm_bbox=_img_bbox_norm,
         scale_label="图像轮廓矢量化 (请核对校准尺寸)",
     )
+    for part in parts:
+        part["needs_calibration"] = True
+        part["review_reasons"].append("图片没有可靠比例，请按标注校准尺寸并核对轮廓和孔位")
     return {
         "filename": filename,
         "detected_scale_label": "图像轮廓矢量化 (请核对校准尺寸)",
@@ -521,7 +528,8 @@ def find_dwg_converter() -> Optional[Tuple[str, str]]:
 
 
 def _extract_embedded_dwg_png(dwg_path: str) -> Optional[bytes]:
-    data = open(dwg_path, "rb").read()
+    with open(dwg_path, "rb") as source:
+        data = source.read()
     i0 = data.find(b"\x89PNG\r\n\x1a\n")
     if i0 < 0:
         return None
@@ -540,10 +548,15 @@ def _extract_embedded_dwg_png(dwg_path: str) -> Optional[bytes]:
     return out.getvalue()
 
 
-def extract_parts_from_dwg(dwg_path: str, filename: Optional[str] = None) -> Tuple[Dict[str, Any], bytes, str]:
+def extract_parts_from_dwg(
+    dwg_path: str,
+    filename: Optional[str] = None,
+    crop_bbox_norm: Optional[List[float]] = None,
+    rotation: int = 0,
+) -> Tuple[Dict[str, Any], bytes, str]:
     """
-    Attempt 1:1 DWG -> DXF vector conversion via ODAFileConverter / dwg2dxf;
-    if unavailable on host PC, extract embedded DWG preview thumbnail + raster contours with clear notice.
+    Convert DWG to DXF, or display the embedded thumbnail for reference only.
+    A thumbnail has neither a reliable scale nor the full drawing geometry.
     """
     fname = filename or os.path.basename(dwg_path)
     conv = find_dwg_converter()
@@ -557,18 +570,22 @@ def extract_parts_from_dwg(dwg_path: str, filename: Optional[str] = None) -> Tup
             out_dxf = os.path.join(out_dir, "input.dxf")
             if kind == "oda":
                 # ODAFileConverter <in_dir> <out_dir> ACAD2018 DXF 0 1 *.dwg
-                subprocess.run(
+                converted = subprocess.run(
                     [exe, in_dir, out_dir, "ACAD2018", "DXF", "0", "1", "*.dwg"],
                     timeout=30,
                     check=False,
                 )
             else:
-                subprocess.run([exe, "-o", out_dxf, tmp_dwg], timeout=30, check=False)
+                converted = subprocess.run([exe, "-o", out_dxf, tmp_dwg], timeout=30, check=False)
 
-            if os.path.isfile(out_dxf):
-                res, png = extract_parts_from_dxf(out_dxf, filename=fname)
-                res["detected_scale_label"] = "DWG→DXF 1:1 矢量解析"
-                return res, png, "已通过 DWG 转换器完成 1:1 矢量提取"
+            if converted.returncode == 0 and os.path.isfile(out_dxf):
+                res, png = extract_parts_from_dxf(
+                    out_dxf, filename=fname, crop_bbox_norm=crop_bbox_norm, rotation=rotation
+                )
+                res["detected_scale_label"] = "DWG→" + res["detected_scale_label"]
+                for part in res["parts"]:
+                    part["scale_label"] = res["detected_scale_label"]
+                return res, png, f"DWG 矢量提取 {len(res['parts'])} 个零件"
         finally:
             shutil.rmtree(in_dir, ignore_errors=True)
             shutil.rmtree(out_dir, ignore_errors=True)
@@ -576,30 +593,18 @@ def extract_parts_from_dwg(dwg_path: str, filename: Optional[str] = None) -> Tup
     # Fallback: extract embedded AutoCAD PNG thumbnail inside DWG binary
     thumb_png = _extract_embedded_dwg_png(dwg_path)
     if thumb_png:
-        res, norm_png = extract_parts_from_image_bytes(thumb_png, filename=fname)
-        res["detected_scale_label"] = "DWG 内嵌预览识别 (配置 ODA 可获 1:1 矢量)"
-        # If tiny low-res DWG thumbnail didn't yield clean contour, seed a default editable plate from metadata
-        if not res["parts"]:
-            meta = _parse_metadata_from_text_and_filename("", fname)
-            outer = [[0.0, 0.0], [200.0, 0.0], [200.0, 120.0], [0.0, 120.0]]
-            metrics = compute_part_metrics(outer, [], meta["thickness"])
-            res["parts"] = [
-                {
-                    "id": f"part-{uuid.uuid4().hex[:8]}",
-                    "name": meta["base_name"],
-                    "material": meta["material"],
-                    "thickness": meta["thickness"],
-                    "quantity": meta["quantity"],
-                    "status": "pending",
-                    "include_in_nesting": True,
-                    "pdf_bbox": [0.1, 0.1, 0.9, 0.9],
-                    "outer": outer,
-                    "holes": [],
-                    "scale_label": res["detected_scale_label"],
-                    **metrics,
-                }
-            ]
-        return res, norm_png, "本机未安装 ODAFileConverter，已读取 DWG 内嵌预览图（可在系统设置配置 ODA 或导出 DXF/PDF）"
+        if rotation % 360:
+            out = io.BytesIO()
+            with Image.open(io.BytesIO(thumb_png)) as image:
+                image.rotate(-rotation, expand=True).save(out, format="PNG")
+            thumb_png = out.getvalue()
+        reason = "未配置 DWG 转换器" if conv is None else "DWG 矢量转换失败"
+        return {
+            "filename": fname,
+            "detected_scale_label": "DWG 仅预览（比例未知）",
+            "preview_only": True,
+            "parts": [],
+        }, thumb_png, f"{reason}，缩略图不参与报价。请配置转换器或另存为 DXF 导入"
 
     raise ValueError("无法解析该 DWG 文件，请安装 ODA File Converter 或另存为 DXF/PDF 导入")
 
@@ -616,7 +621,12 @@ def _build_part_objects_from_polygons(
     y_is_up: bool,
     to_norm_bbox: Any,
     scale_label: str,
+    native_circles: Optional[Dict[Polygon, Tuple[float, float, float]]] = None,
 ) -> List[Dict[str, Any]]:
+    # DXF input has explicit circle entities and verified ring containment.
+    # Raster contours still require approximate circle fitting and de-noising.
+    is_dxf = native_circles is not None
+    tolerance = 0.0 if is_dxf else 0.12
     parts: List[Dict[str, Any]] = []
     for idx, op in enumerate(outer_polys):
         minx, miny, maxx, maxy = op.bounds
@@ -627,7 +637,7 @@ def _build_part_objects_from_polygons(
             return (lx, ly)
 
         outer_coords = [to_local_mm(x, y) for x, y in list(op.exterior.coords)]
-        outer_pts = _simplify_ring_coords(outer_coords, tol=0.12)
+        outer_pts = _simplify_ring_coords(outer_coords, tol=tolerance)
         if len(outer_pts) < 3:
             continue
 
@@ -635,14 +645,20 @@ def _build_part_objects_from_polygons(
         accepted: List[Polygon] = []
         kids = sorted(children_map.get(idx, []), key=lambda g: g.area, reverse=True)
         for hk in kids:
-            if hk.area > op.area * 0.92:
-                continue
-            if any(a.buffer(0.5).contains(hk.representative_point()) for a in accepted):
-                continue
-            accepted.append(hk)
+            if not is_dxf:
+                if hk.area > op.area * 0.92:
+                    continue
+                if any(a.buffer(0.5).contains(hk.representative_point()) for a in accepted):
+                    continue
+                accepted.append(hk)
             hk_coords = [to_local_mm(x, y) for x, y in list(hk.exterior.coords)]
-            hk_poly = Polygon(hk_coords)
-            circ = _detect_circle(hk_poly)
+            if native_circles is None:
+                circ = _detect_circle(Polygon(hk_coords), raster=True)
+            elif hk in native_circles:
+                x, y, diameter = native_circles[hk]
+                circ = (*to_local_mm(x, y), diameter * scale_to_mm)
+            else:
+                circ = None
             hid = f"hole-{uuid.uuid4().hex[:6]}"
             if circ is not None:
                 cx, cy, diam = circ
@@ -658,11 +674,12 @@ def _build_part_objects_from_polygons(
                     }
                 )
             else:
-                h_pts = _simplify_ring_coords(hk_coords, tol=0.12)
+                h_pts = _simplify_ring_coords(hk_coords, tol=tolerance)
                 if len(h_pts) >= 3:
                     holes_out.append({"id": hid, "type": "polygon", "points": h_pts})
 
-        metrics = compute_part_metrics(outer_pts, holes_out, meta["thickness"])
+        circular_outer = native_circles is not None and op in native_circles
+        metrics = compute_part_metrics(outer_pts, holes_out, meta["thickness"], circular_outer)
         pname = meta["base_name"] if len(outer_polys) == 1 else f"{meta['base_name']}-零件{idx + 1}"
         parts.append(
             {
@@ -673,6 +690,8 @@ def _build_part_objects_from_polygons(
                 "quantity": meta["quantity"],
                 "status": "pending",
                 "include_in_nesting": True,
+                "review_reasons": list(meta.get("review_reasons", [])),
+                "circular_outer": circular_outer,
                 "pdf_bbox": to_norm_bbox(minx, miny, maxx, maxy),
                 "outer": outer_pts,
                 "holes": holes_out,
@@ -709,6 +728,18 @@ def expand_zip_files(zip_path: str, extract_dir: str) -> List[Tuple[str, str]]:
     return results
 
 
+def read_pdf_page(path, filename, page_index, rotation=0, crop_bbox_norm=None):
+    result = extract_parts_from_pdf(path, filename, rotation, crop_bbox_norm, page_index)
+    png = render_pdf_page_png(path, rotation=rotation, dpi=160, page_index=page_index)
+    source = "矢量"
+    if result["raster_fallback"]:
+        result, _ = extract_parts_from_image_bytes(png, filename, crop_bbox_norm=crop_bbox_norm)
+        source = "扫描件"
+    count = len(result["parts"])
+    note = f"{source}识别 {count} 个候选件" if count else "未检出闭合轮廓，请核对原图或手工新建"
+    return result, png, note
+
+
 def parse_single_drawing_file(
     file_path: str,
     original_name: str,
@@ -734,18 +765,7 @@ def parse_single_drawing_file(
         for p_idx in range(page_count):
             fid = f"file-{uuid.uuid4().hex[:8]}"
             display_name = original_name if page_count == 1 else f"{original_name} [第{p_idx + 1}页]"
-            res = extract_parts_from_pdf(saved_src, filename=display_name, rotation=0, page_index=p_idx)
-            png_bytes = render_pdf_page_png(saved_src, rotation=0, dpi=160, page_index=p_idx)
-            note = f"矢量识别 {len(res['parts'])} 个零件"
-
-            # Scanned raster PDF fallback!
-            if len(res["parts"]) == 0:
-                img_res, _ = extract_parts_from_image_bytes(png_bytes, filename=display_name)
-                if img_res["parts"]:
-                    res = img_res
-                    note = f"扫描件图像识别 {len(res['parts'])} 个轮廓"
-                else:
-                    note = "未检出自动闭合轮廓（支持框选或手动新建）"
+            res, png_bytes, note = read_pdf_page(saved_src, display_name, p_idx)
 
             png_path = os.path.join(storage_dir, f"{fid}.png")
             with open(png_path, "wb") as f:
@@ -792,7 +812,7 @@ def parse_single_drawing_file(
                 "rotation": 0,
                 "preview_png_path": png_path,
                 "detected_scale_label": res["detected_scale_label"],
-                "parse_note": f"DXF 1:1 提取 {len(res['parts'])} 个零件",
+                "parse_note": f"DXF 矢量提取 {len(res['parts'])} 个零件",
                 "parts": res["parts"],
             }
         )
@@ -814,6 +834,7 @@ def parse_single_drawing_file(
                 "file_id": fid,
                 "filename": original_name,
                 "file_type": "DWG",
+                "preview_only": res.get("preview_only", False),
                 "source_path": saved_src,
                 "page_index": 0,
                 "rotation": 0,

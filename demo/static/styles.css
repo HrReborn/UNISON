@@ -503,6 +503,23 @@ body {
 .status-pill.confirmed { background: #dcfce7; color: #15803d; }
 .status-pill.ignored { background: #e2e8f0; color: #475569; }
 
+.review-note {
+  flex-shrink: 0;
+  margin: 8px 10px 0;
+  padding: 7px 9px;
+  background: #fffbeb;
+  border-left: 3px solid #d97706;
+  color: #92400e;
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  max-height: 25vh;
+  overflow-y: auto;
+}
+.review-note.checked { background: #f1f5f9; color: #475569; border-color: #94a3b8; }
+.btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
 .sidebar-footer,
 .inspector-footer {
   padding: 10px 12px;

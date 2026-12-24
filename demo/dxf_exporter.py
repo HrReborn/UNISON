@@ -37,7 +37,10 @@ def export_single_part_dxf(part: Dict[str, Any]) -> bytes:
     doc.layers.add("ANNOTATIONS", color=2) # Yellow
 
     outer = part.get("outer") or []
-    if len(outer) >= 3:
+    if part.get("circular_outer") and part.get("width_mm"):
+        radius = float(part["width_mm"]) * .5
+        msp.add_circle((radius, radius), radius, dxfattribs={"layer": "OUTER"})
+    elif len(outer) >= 3:
         msp.add_lwpolyline(
             [(float(p[0]), float(p[1])) for p in outer],
             close=True,
@@ -141,7 +144,9 @@ def export_nested_sheets_dxf(
                 _rotate_translate_pt(float(p[0]), float(p[1]), lcx, lcy, cx, cy + y_base, ang)
                 for p in part.get("outer", [])
             ]
-            if len(outer_world) >= 3:
+            if part.get("circular_outer"):
+                msp.add_circle((cx, cy + y_base), lcx, dxfattribs={"layer": "PARTS_OUTER"})
+            elif len(outer_world) >= 3:
                 msp.add_lwpolyline(
                     outer_world,
                     close=True,

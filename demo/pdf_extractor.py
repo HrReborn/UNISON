@@ -6,11 +6,11 @@ import re
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
-import numpy as np
 import pymupdf
-from shapely.affinity import scale as shp_scale, translate as shp_translate
-from shapely.geometry import LineString, MultiPolygon, Point, Polygon, box
+from shapely.geometry import MultiPolygon, Polygon, box
 from shapely.ops import polygonize, unary_union
+
+from drawing_ocr import drawing_labels
 
 PT_TO_MM = 25.4 / 72.0
 STEEL_DENSITY_G_CM3 = 7.85
@@ -47,35 +47,41 @@ def _parse_metadata_from_text_and_filename(text: str, filename: str) -> Dict[str
     stem = os.path.splitext(os.path.basename(filename))[0]
     stem_clean = re.sub(r"\(\d+\)$", "", stem).strip()
     combined = f"{stem_clean}\n{text}"
+    defaults = []
 
     # Material detection
     mat_patterns = [
-        r"(Q\d{3}[A-Z0-9\-]*)",
-        r"(304|316L?|201)",
+        r"(?<![A-Z0-9])(Q\d{3}(?:-?[A-Z]{1,3})?)(?![A-Z0-9])",
+        r"(?<![A-Z0-9])(?:SUS)?(304|316L?|201)(?![A-Z0-9])",
         r"(45#|40Cr|20#|16MnR?)",
         r"(65Mn|NM\d{3}|HG\d+)",
     ]
     material = "Q235B"
     for pat in mat_patterns:
-        m = re.search(pat, combined, re.IGNORECASE)
+        m = re.search(pat, combined, re.IGNORECASE | re.ASCII)
         if m:
             material = m.group(1).upper().replace("-B", "B")
             break
+    else:
+        defaults.append("材质")
 
     # Thickness detection (e.g. "12mm", "厚25", "厚55", "δ=15", "t=10")
     thickness = 10.0
     thk_patterns = [
         r"厚\s*(\d+(?:\.\d+)?)",
+        r"(?:δ|(?<![A-Za-z])t)\s*=?\s*(\d+(?:\.\d+)?)",
         r"(\d+(?:\.\d+)?)\s*mm",
-        r"[δtT]\s*=?\s*(\d+(?:\.\d+)?)",
     ]
     for pat in thk_patterns:
-        m = re.search(pat, combined, re.IGNORECASE)
+        # "150 mm" anywhere in the drawing may be a length, not the plate thickness.
+        m = re.search(pat, stem_clean if pat.endswith("mm") else combined, re.IGNORECASE)
         if m:
             val = float(m.group(1))
             if 0.5 <= val <= 300:
                 thickness = val
                 break
+    else:
+        defaults.append("板厚")
 
     # Quantity detection (e.g. "750件", "数量:16件", "-2件")
     quantity = 1
@@ -85,34 +91,35 @@ def _parse_metadata_from_text_and_filename(text: str, filename: str) -> Dict[str
         r"(\d+)\s*件",
     ]
     for pat in qty_patterns:
-        m = re.search(pat, combined)
-        if m:
-            q = int(m.group(1))
-            if 1 <= q <= 100000:
-                quantity = q
-                break
+        values = {int(q) for q in re.findall(pat, combined) if 1 <= int(q) <= 100000}
+        if len(values) == 1:
+            quantity = values.pop()
+            break
+        if values:
+            defaults.append("数量（多处标注）")
+            break
+    else:
+        defaults.append("数量")
 
     # Clean part name
     part_name = re.sub(r"[-_]?\d+件.*$", "", stem_clean)
-    part_name = re.sub(r"（.*?）|\(.*?\)", "", part_name).strip() or stem_clean
-
-    # Extract explicit dimension numbers from PDF text
-    dim_numbers: List[float] = []
-    for tok in re.findall(r"(?<![A-Za-z0-9])(\d{2,4}(?:\.\d+)?)(?![A-Za-z0-9])", text):
-        v = float(tok)
-        if 10.0 <= v <= 6000.0 and not (2020 <= v <= 2035):
-            dim_numbers.append(v)
+    part_name = re.sub(r"[（(].*?[）)]", "", part_name).strip() or stem_clean
 
     return {
         "base_name": part_name,
         "material": material,
         "thickness": thickness,
         "quantity": quantity,
-        "dim_numbers": sorted(set(dim_numbers)),
+        "defaults": defaults,
+        "review_reasons": _default_warning(defaults),
     }
 
 
-def _detect_circle(poly: Polygon) -> Optional[Tuple[float, float, float]]:
+def _default_warning(defaults):
+    return ["、".join(defaults) + "为默认值，请按图纸修正"] if defaults else []
+
+
+def _detect_circle(poly: Polygon, *, raster: bool = False) -> Optional[Tuple[float, float, float]]:
     """If polygon is circular, return (cx, cy, diameter)."""
     area = poly.area
     perim = poly.length
@@ -128,13 +135,12 @@ def _detect_circle(poly: Polygon) -> Optional[Tuple[float, float, float]]:
     if circularity >= 0.88 and aspect >= 0.90:
         cx = 0.5 * (minx + maxx)
         cy = 0.5 * (miny + maxy)
-        diam = 0.5 * (w + h)
         # Check radial consistency
         coords = list(poly.exterior.coords)[:-1]
-        if len(coords) >= 8:
+        if len(coords) >= (8 if raster else 12):
             radii = [math.hypot(x - cx, y - cy) for x, y in coords]
             mean_r = sum(radii) / len(radii)
-            if mean_r > 0 and max(abs(r - mean_r) for r in radii) / mean_r < 0.08:
+            if mean_r > 0 and max(abs(r - mean_r) for r in radii) / mean_r < (.08 if raster else .025):
                 return (cx, cy, 2.0 * mean_r)
     return None
 
@@ -143,6 +149,7 @@ def compute_part_metrics(
     outer_pts: List[List[float]],
     holes: List[Dict[str, Any]],
     thickness_mm: float,
+    circular_outer: bool = False,
 ) -> Dict[str, float]:
     outer_poly = Polygon(outer_pts)
     if not outer_poly.is_valid:
@@ -166,8 +173,10 @@ def compute_part_metrics(
             hole_area += abs(hp.area)
             hole_perim += hp.length
 
-    net_area_mm2 = max(1.0, abs(outer_poly.area) - hole_area)
-    cut_length_mm = outer_poly.length + hole_perim
+    area = math.pi * (width_mm / 2) ** 2 if circular_outer else outer_poly.area
+    perimeter = math.pi * width_mm if circular_outer else outer_poly.length
+    net_area_mm2 = max(0.0, area - hole_area)
+    cut_length_mm = perimeter + hole_perim
     # weight (kg) = area (mm^2) * thickness (mm) * 7.85e-6
     weight_kg = net_area_mm2 * max(0.1, thickness_mm) * STEEL_DENSITY_G_CM3 * 1e-6
 
@@ -201,161 +210,281 @@ def _make_circle_points(cx: float, cy: float, diameter: float, n: int = 48) -> L
     ]
 
 
-def _find_collinear_dash_dot_segments(
-    raw_lines: List[Tuple[Tuple[float, float], Tuple[float, float]]]
-) -> set:
-    """
-    Detect AutoCAD plotted CENTER / DASHED chains:
-    short dash segments (1.5..9 pt) collinear with longer segments separated by small gaps (1..8 pt).
-    Returns indices of segments belonging to centerline chains.
-    """
-    short_indices = []
-    seg_info = []
-    for idx, (p1, p2) in enumerate(raw_lines):
-        dx = p2[0] - p1[0]
-        dy = p2[1] - p1[1]
-        length = math.hypot(dx, dy)
-        ang = math.atan2(dy, dx) % math.pi
-        seg_info.append((p1, p2, length, ang, dx, dy))
-        if 1.2 <= length <= 9.5:
-            short_indices.append(idx)
-
-    if not short_indices:
-        return set()
-
-    centerline_ids = set()
-    for s_idx in short_indices:
-        sp1, sp2, slen, sang, sdx, sdy = seg_info[s_idx]
-        ux, uy = sdx / slen, sdy / slen
-        mx, my = 0.5 * (sp1[0] + sp2[0]), 0.5 * (sp1[1] + sp2[1])
-        # Find all segments collinear with this short dash
-        collinear = []
-        long_neighbors = 0
-        for j, (qp1, qp2, qlen, qang, _, _) in enumerate(seg_info):
-            if qlen < 1.0:
-                continue
-            ang_diff = min(abs(sang - qang), math.pi - abs(sang - qang))
-            if ang_diff > 0.035:
-                continue
-            # Perpendicular distance from line
-            perp = abs((qp1[0] - mx) * (-uy) + (qp1[1] - my) * ux)
-            if perp > 0.8:
-                continue
-            t1 = (qp1[0] - mx) * ux + (qp1[1] - my) * uy
-            t2 = (qp2[0] - mx) * ux + (qp2[1] - my) * uy
-            tmin, tmax = min(t1, t2), max(t1, t2)
-            collinear.append((tmin, tmax, j, qlen))
-            if qlen >= 12.0 and abs(tmin) < 85.0 or abs(tmax) < 85.0:
-                if min(abs(tmin), abs(tmax)) < 45.0:
-                    long_neighbors += 1
-
-        if long_neighbors >= 2 and len(collinear) >= 3:
-            collinear.sort(key=lambda x: x[0])
-            # Walk contiguous chain around s_idx with small gaps (< 10 pt)
-            pos = next(k for k, item in enumerate(collinear) if item[2] == s_idx)
-            chain = {s_idx}
-            cur_min, cur_max = collinear[pos][0], collinear[pos][1]
-            for k in range(pos + 1, len(collinear)):
-                tmin, tmax, j, _ = collinear[k]
-                if 0.3 <= (tmin - cur_max) <= 10.5:
-                    chain.add(j)
-                    cur_max = tmax
-                elif tmin - cur_max > 10.5:
-                    break
-            for k in range(pos - 1, -1, -1):
-                tmin, tmax, j, _ = collinear[k]
-                if 0.3 <= (cur_min - tmax) <= 10.5:
-                    chain.add(j)
-                    cur_min = tmin
-                elif cur_min - tmax > 10.5:
-                    break
-            if len(chain) >= 3:
-                centerline_ids.update(chain)
-
-    return centerline_ids
+def _diameter_scale(profiles, words):
+    """Cross-check a ring's outer diameter against concentric inner or tooth diameters."""
+    if len(profiles) != 1:
+        return None
+    outer, holes = profiles[0]
+    circle = _detect_circle(outer)
+    if not circle or not holes:
+        return None
+    cx, cy, diameter = circle
+    if len(outer.exterior.coords) < 48 or any(
+        abs(math.hypot(x-cx, y-cy) - diameter/2) > diameter * .0005
+        for x, y in outer.exterior.coords
+    ):
+        return None
+    bore = max(holes, key=lambda h: h.area)
+    if math.dist((cx, cy), bore.centroid.coords[0]) > diameter * .01:
+        return None
+    spans = [2 * math.hypot(x-cx, y-cy) for x, y in bore.exterior.coords]
+    labels = set()
+    for x0, y0, x1, y1, token in words:
+        # OCR may transcribe the diameter sign as a leading zero. Never
+        # accept this on its own or confuse it with an ordinary decimal.
+        m = re.fullmatch(r"[Øø∅Φφ⌀0]\s*([1-9]\d{1,4}(?:\.\d+)?)", token)
+        if m and math.dist((cx, cy), ((x0+x1)/2, (y0+y1)/2)) <= diameter:
+            labels.add(float(m[1]))
+    matches = []
+    for label in labels:
+        scale = label / diameter
+        support = {v for v in labels if v < label and
+                   any(abs(v / (s * scale) - 1) < .006 for s in (min(spans), max(spans)) if s > 0)}
+        if support:
+            matches.append((scale, label))
+    return matches[0] if len(matches) == 1 else None
 
 
 def _estimate_scale_mm_per_pt(
-    candidate_polys_pt: List[Polygon],
-    dim_numbers: List[float],
-    page_w_pt: float,
-    page_h_pt: float,
-    filename: str,
-) -> Tuple[float, str]:
-    """
-    Estimate scale factor converting PDF points -> real part millimeters.
-    1 pt = 25.4/72 mm on paper; if drawing is 1:S, real_mm = pt * (25.4/72) * S.
-    Also accounts for AutoCAD 'Fit to paper' ~3.1% shrink when detected.
-    """
-    base = PT_TO_MM
-    if not candidate_polys_pt:
-        return base, "1:1"
-
-    # Collect characteristic widths/heights (in 1:1 paper mm) of the primary outer polygon
-    paper_dims_mm: List[float] = []
-    for p in candidate_polys_pt[:1]:
-        minx, miny, maxx, maxy = p.bounds
-        w_mm = (maxx - minx) * base
-        h_mm = (maxy - miny) * base
-        if w_mm > 3.0:
-            paper_dims_mm.append(w_mm)
-        if h_mm > 3.0:
-            paper_dims_mm.append(h_mm)
-
-    # 1. Try matching against explicit dimension numbers extracted from PDF text
-    if dim_numbers and paper_dims_mm:
-        ratio_votes: List[float] = []
-        for d_val in dim_numbers:
-            for pm in paper_dims_mm:
-                ratio = d_val / pm
-                if 0.2 <= ratio <= 25.0:
-                    ratio_votes.append(ratio)
-        # Also test against all top-3 polygons if multiple parts on page
-        for p in candidate_polys_pt[1:3]:
-            b = p.bounds
-            for pm in ((b[2] - b[0]) * base, (b[3] - b[1]) * base):
-                if pm > 3.0:
-                    for d_val in dim_numbers:
-                        ratio = d_val / pm
-                        if 0.2 <= ratio <= 25.0:
-                            ratio_votes.append(ratio)
-        best_cluster: List[float] = []
-        for r in ratio_votes:
-            cluster = [x for x in ratio_votes if abs(x - r) / r < 0.012]
-            if len(cluster) > len(best_cluster):
-                best_cluster = cluster
-        if len(best_cluster) >= 2:
-            avg_ratio = sum(best_cluster) / len(best_cluster)
-            return base * avg_ratio, f"自动匹配尺寸 (×{avg_ratio:.3f})"
-
-    # 2. Check common standard engineering drawing scales (both exact and AutoCAD A4/A3 fit-to-printable ~1.0316x)
-    standard_scales = [1.0, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 10.0, 0.5]
-    best_s = 1.0
-    best_label = "1:1"
-    best_score = -1e9
-    for s in standard_scales:
-        for fit_mult, tag in [(1.0, ""), (1.0316, " 适配打印幅面")]:
-            eff_s = s * fit_mult
-            scaled = [d * eff_s for d in paper_dims_mm]
-            if not scaled:
+    profiles: list, words: list, text: str
+) -> Tuple[float, str, bool]:
+    """Require independent dimensions; a square and a single label are one observation."""
+    votes = []
+    radial = _diameter_scale(profiles, words)
+    if radial:
+        scale, diameter = radial
+        return scale, f"内外径匹配 (外径 {diameter:g} mm)", False
+    for poly, _ in profiles:
+        x0, y0, x1, y1 = poly.bounds
+        for left, top, right, bottom, token, *_ in words:
+            if not re.fullmatch(r"[1-9]\d{0,4}(?:\.\d+)?", token):
                 continue
-            max_d = max(scaled)
-            if max_d < 25.0 or max_d > 3000.0:
-                continue
-            int_err = sum(abs(v - round(v)) for v in scaled) / len(scaled)
-            penalty = 0.0 if fit_mult == 1.0 else 0.035
-            # Prefer common scales 1:1, 1:2, 1:2.5, 1:3 over 1:10
-            if s in (1.0, 2.0, 2.5, 3.0):
-                prior = 0.06 - s * 0.005
-            else:
-                prior = -0.04 - s * 0.005
-            score = -int_err - penalty + prior
-            if score > best_score:
-                best_score = score
-                best_s = eff_s
-                best_label = f"1:{s:g}{tag}"
+            value = float(token)
+            x, y = (left + right) / 2, (top + bottom) / 2
+            for length, offset, distance in (
+                (x1 - x0, abs(x - (x0 + x1) / 2), min(abs(y - y0), abs(y - y1))),
+                (y1 - y0, abs(y - (y0 + y1) / 2), min(abs(x - x0), abs(x - x1))),
+            ):
+                if offset > max(12, length * 0.18) or distance > max(140, length * 0.5):
+                    continue
+                ratio = value / length
+                if PT_TO_MM / 20 <= ratio <= PT_TO_MM * 100:
+                    votes.append((ratio, value, length))
 
-    return base * best_s, best_label
+    # Group by distinct labelled values, not number of paths or duplicate text runs.
+    best = {}
+    ambiguous = False
+    for ratio, _, _ in votes:
+        cluster = {}
+        for r, value, length in votes:
+            if abs(r / ratio - 1) < 0.008:
+                cluster[value] = max(length, cluster.get(value, 0))
+        if len(cluster) > len(best):
+            best, ambiguous = cluster, False
+        elif len(cluster) == len(best) and cluster != best:
+            ambiguous = True
+    if len(best) >= 2 and not ambiguous:
+        # Longer dimensions are less affected by plotting resolution.
+        factor = sum(v * l for v, l in best.items()) / sum(l*l for l in best.values())
+        return factor, f"{len(best)} 个尺寸匹配 (×{factor / PT_TO_MM:.4g})", False
+
+    ratios = set()
+    for a, b in re.findall(r"(?im)^\s*(?:比例|scale)?\s*(\d+(?:\.\d+)?)\s*[:：]\s*(\d+(?:\.\d+)?)\s*$", text):
+        if float(a) and 0.05 <= float(b) / float(a) <= 100:
+            ratios.add(float(b) / float(a))
+    if len(ratios) == 1:
+        ratio = ratios.pop()
+        return PT_TO_MM * ratio, f"标注比例 ×{ratio:g}（请核对打印缩放）", True
+    return PT_TO_MM, "纸面尺寸（比例未知，需校准）", True
+
+
+def _drawing_edges(drawing: dict, matrix: pymupdf.Matrix):
+    """Retain the vertices actually connected by the plotter, including tiny fillets."""
+    def xy(point):
+        p = point * matrix
+        return round(p.x, 3), round(p.y, 3)
+
+    for item in drawing["items"]:
+        op = item[0]
+        if op == "l":
+            yield xy(item[1]), xy(item[2])
+        elif op == "c":
+            points = _sample_cubic_bezier(*(xy(pt) for pt in item[1:5]))
+            yield from zip(points, points[1:])
+        elif op in ("re", "qu"):
+            r = item[1]
+            corners = (r.tl, r.tr, r.br, r.bl) if op == "re" else (r.ul, r.ur, r.lr, r.ll)
+            pts = [xy(q) for q in corners]
+            yield from zip(pts, pts[1:] + pts[:1])
+
+
+def _closed_profiles(drawings, matrix, pw, ph, crop):
+    # A single path can contain a frame AND many disconnected parts. Inspect
+    # individual edges, not the bounding rectangle of the whole PDF path.
+    by_width = {}
+    for d in drawings:
+        if d.get("type") not in ("s", "fs") or d.get("stroke_opacity") == 0:
+            continue
+        if str(d.get("dashes") or "").replace(" ", "") not in ("", "[]0"):
+            continue
+        edges = by_width.setdefault(round(float(d.get("width") or 0), 3), {})
+        for a, b in _drawing_edges(d, matrix):
+            if a != b:
+                edges[(a, b) if a < b else (b, a)] = None
+
+    widths = sorted(by_width)
+    if not widths:
+        return [], []
+    heavy = by_width[widths[-1]]
+    spans = sum(abs(x1-x0) > pw * .65 or abs(y1-y0) > ph * .65
+                for (x0, y0), (x1, y1) in heavy)
+    preferred = None
+    if len(widths) > 1 and spans >= 3 and any(
+        min(x, pw-x) < pw*.08 or min(y, ph-y) < ph*.08
+        for edge in heavy for x, y in edge
+    ):
+        # Heavy drawing frame and title grid, even when one edge is split.
+        widths.pop()
+    elif len(widths) > 1 and widths[-1] >= widths[-2] * 1.5 and len(heavy) >= 4:
+        # Thick outlines often have thinner dimensions across them. Keep
+        # independent closed paths of other widths (e.g. drilled holes) too.
+        preferred = widths[-1]
+
+    # Do not node at crossings. A dimension extension passing through a
+    # contour isn't a junction. Polygonize each lineweight separately first.
+    shells = []
+    main_shells = []
+    for w in widths:
+        for p in polygonize(list(by_width[w])):
+            shell = Polygon(p.exterior)
+            if shell.area < 4 or not shell.is_valid:
+                continue
+            x0, y0, x1, y1 = shell.bounds
+            bw, bh = x1-x0, y1-y0
+            if crop is not None:
+                if not crop.covers(shell):
+                    continue
+            elif (bw > pw * .72 and bh > ph * .72 and shell.area > .97*bw*bh
+                  or min(x0, y0, pw-x1, ph-y1) < 0):
+                continue
+            if min(bw, bh) >= 1.5:
+                shells.append(shell)
+                if w == preferred and shell.area >= 120:
+                    main_shells.append(shell)
+    if main_shells:
+        shells = [p for p in shells if any(q.covers(p) for q in main_shells)]
+
+    # Classify by full containment, never by a single representative point.
+    # A nested ring can cover almost the entire outer area on a thin washer.
+    shells.sort(key=lambda p: -p.area)
+    profiles = []
+    warnings = []
+    for shell in shells:
+        for outer, holes in profiles:
+            if outer.equals(shell):
+                break
+            if outer.contains_properly(shell):
+                if (shell.area < 40 and len(shell.exterior.coords) > 8
+                        and _detect_circle(shell) is None):
+                    warnings.append("已过滤疑似标注字符，请核对细小异形孔")
+                    break
+                if any(h.intersects(shell) for h in holes):
+                    warnings.append("内轮廓有嵌套或交叠，请核对孔位和局部详图")
+                else:
+                    holes.append(shell)
+                break
+        else:
+            if shell.area >= 120:
+                profiles.append((shell, []))
+
+    if not profiles:
+        return [], []
+    # Merge only exactly shared edges, never bridge a clearance with buffer().
+    # This recovers a side view split by a visible step.
+    merged = unary_union([p for p, _ in profiles])
+    outers = [merged] if isinstance(merged, Polygon) else list(merged.geoms)
+    if len(outers) < len(profiles):
+        warnings.append("有相连或重叠的轮廓，请核对合并边界")
+    output = []
+    for p in outers:
+        outer = Polygon(p.exterior)
+        holes = [h for parent, children in profiles if outer.covers(parent) for h in children]
+        holes += [Polygon(r) for r in p.interiors]
+        output.append((outer, holes))
+    output.sort(key=lambda entry: -entry[0].area)
+    return output, list(dict.fromkeys(warnings))
+
+
+def _orthographic_front(profiles):
+    """Recognize a matching front/rectangular side/isometric set conservatively."""
+    if len(profiles) != 3:
+        return None
+    for iso, _ in profiles:
+        coords = list(iso.exterior.coords)
+        angles = {round(math.degrees(math.atan2(y2-y1, x2-x1))) % 180
+                  for (x1, y1), (x2, y2) in zip(coords, coords[1:])}
+        for rotation in (0, 90):
+            if angles != {(a+rotation) % 180 for a in (30, 90, 150)}:
+                continue
+            views = [entry for entry in profiles if entry[0] is not iso]
+            for (front, holes), (side, side_holes) in (views, views[::-1]):
+                if side_holes or not side.equals(side.envelope) or front.equals(front.envelope):
+                    continue
+                def size(p):
+                    x0, y0, x1, y1 = p.bounds
+                    return (x1-x0, y1-y0) if not rotation else (y1-y0, x1-x0)
+                w, h = size(front)
+                depth, side_h = size(side)
+                iso_w, _ = size(iso)
+                # Both true isometric projection and full-scale isometric drawing.
+                if abs(h - side_h) < .2 and any(
+                    abs(iso_w - (w + depth) * k) < .3
+                    for k in (math.sqrt(.5), math.cos(math.pi/6))
+                ):
+                    return (front, holes), side
+    return None
+
+
+def _side_thickness(outer, others, words, scale):
+    """Only suggest a depth when a matching side view has a local dimension."""
+    values = set()
+    left, top, right, bottom = outer.bounds
+    for side, holes in others:
+        if holes or not side.equals(side.envelope):
+            continue
+        a, b, c, d = side.bounds
+        if abs((bottom-top) - (d-b)) < .25:
+            depth = c-a
+        elif abs((right-left) - (c-a)) < .25:
+            depth = d-b
+        else:
+            continue
+        for x0, y0, x1, y1, token in words:
+            if re.fullmatch(r"[1-9]\d{0,2}(?:\.\d+)?", token):
+                value = float(token)
+                if (abs(depth * scale / value - 1) < .01 and value <= 300
+                        and a-35 < (x0+x1)/2 < c+35 and b-35 < (y0+y1)/2 < d+35):
+                    values.add(value)
+    return values.pop() if len(values) == 1 else None
+
+
+def _local_quantities(profiles, words):
+    """Associate separate callouts only when they map unambiguously one-to-one."""
+    quantities = {}
+    for x0, y0, x1, y1, token in words:
+        match = re.search(r"(\d+)\s*件", token)
+        if not match or not 1 <= int(match[1]) <= 100000:
+            continue
+        pos = ((x0+x1)/2, (y0+y1)/2)
+        distances = sorted((math.dist(pos, poly.envelope.centroid.coords[0]), i)
+                           for i, (poly, _) in enumerate(profiles))
+        if len(distances) < 2 or distances[0][0] >= .75 * distances[1][0]:
+            return {}
+        idx = distances[0][1]
+        if idx in quantities and quantities[idx] != int(match[1]):
+            return {}
+        quantities[idx] = int(match[1])
+    return quantities if len(quantities) == len(profiles) else {}
 
 
 def extract_parts_from_pdf(
@@ -365,428 +494,96 @@ def extract_parts_from_pdf(
     crop_bbox_norm: Optional[List[float]] = None,
     page_index: int = 0,
 ) -> Dict[str, Any]:
-    """
-    Extract 2D CAD single parts (outer contour + inner holes) and metadata from a vector PDF page.
-    If crop_bbox_norm = [nx0, ny0, nx1, ny1] in [0..1] of the rotated page is provided,
-    only extracts geometry inside that user-selected box!
-    """
+    """Extract visible vector loops in the same coordinate system as the PNG preview."""
     fname = filename or os.path.basename(pdf_path)
-    doc = pymupdf.open(pdf_path)
-    page_count = len(doc)
-    p_idx = max(0, min(page_index, page_count - 1))
-    page = doc[p_idx]
-    if rotation:
+    with pymupdf.open(pdf_path) as doc:
+        page_count = len(doc)
+        p_idx = max(0, min(page_index, page_count - 1))
+        page = doc[p_idx]
         page.set_rotation((page.rotation + rotation) % 360)
-
-    rect = page.rect
-    pw, ph = float(rect.width), float(rect.height)
-    raw_text = page.get_text("text") or ""
-    meta = _parse_metadata_from_text_and_filename(raw_text, fname)
-
-    crop_rect_pt: Optional[Tuple[float, float, float, float]] = None
-    if crop_bbox_norm and len(crop_bbox_norm) == 4:
-        nx0, ny0, nx1, ny1 = crop_bbox_norm
-        cx0, cx1 = sorted([max(0.0, min(1.0, nx0)) * pw, max(0.0, min(1.0, nx1)) * pw])
-        cy0, cy1 = sorted([max(0.0, min(1.0, ny0)) * ph, max(0.0, min(1.0, ny1)) * ph])
-        if (cx1 - cx0) > 5.0 and (cy1 - cy0) > 5.0:
-            crop_rect_pt = (cx0, cy0, cx1, cy1)
-
-    drawings = page.get_drawings()
-
-    # 1. Identify filled triangle arrowheads (3-5 items, small size 1.5..18 pt)
-    arrow_boxes: List[Polygon] = []
-    stroke_drawings = []
-    for d in drawings:
-        r = d["rect"]
-        dtype = d.get("type")
-        max_dim = max(r.width, r.height)
-        if dtype in ("f", "fs") and 1.2 <= max_dim <= 18.0 and 2 <= len(d["items"]) <= 5:
-            arrow_boxes.append(box(r.x0 - 1.8, r.y0 - 1.8, r.x1 + 1.8, r.y1 + 1.8))
-        if dtype in ("s", "fs"):
-            stroke_drawings.append(d)
-
-    arrow_union = unary_union(arrow_boxes) if arrow_boxes else None
-
-    # 2. Check stroke width distribution to detect CAD layered PDFs
-    #    Case A (AutoCAD default): part lines ~0.48-0.96, outer sheet border ~2.04
-    #    Case B (SolidWorks/NX): visible part contour is thickest non-border stroke (~1.98), dims/frames thinner (~0.22-0.99)
-    non_border_widths = []
-    for d in stroke_drawings:
-        r = d["rect"]
-        w = round(float(d.get("width") or 0.0), 3)
-        if w > 0 and not (r.width > pw * 0.72 and r.height > ph * 0.72):
-            if max(r.width, r.height) > 20.0:
-                non_border_widths.append((w, len(d["items"]), d))
-
-    distinct_widths = sorted(set(w for w, _, _ in non_border_widths))
-    preferred_thick_contour_width: Optional[float] = None
-    if len(distinct_widths) >= 3:
-        max_w = distinct_widths[-1]
-        second_w = distinct_widths[-2]
-        # Check if max_w is exclusively part contours (not spanning >80% of page as frame)
-        max_w_paths = [d for w, _, d in non_border_widths if w == max_w]
-        total_items_max_w = sum(len(d["items"]) for d in max_w_paths)
-        spans_full_page = any(
-            d["rect"].width > pw * 0.75 or d["rect"].height > ph * 0.75 for d in max_w_paths
+        pw, ph = page.rect.width, page.rect.height
+        matrix = page.rotation_matrix
+        raw_text = page.get_text("text") or ""
+        words = [(*tuple(pymupdf.Rect(word[:4]) * matrix), word[4])
+                 for word in page.get_text("words")]
+        crop = None
+        if crop_bbox_norm is not None:
+            nx0, ny0, nx1, ny1 = [min(1, max(0, v)) for v in crop_bbox_norm]
+            crop = box(nx0 * pw, ny0 * ph, nx1 * pw, ny1 * ph)
+        drawings = page.get_drawings()
+        profiles, warnings = _closed_profiles(drawings, matrix, pw, ph, crop)
+        # A failed vector search is not evidence that the page was scanned.
+        # In particular never vectorize annotation text just outside a crop.
+        region = crop if crop is not None else box(0, 0, pw, ph)
+        raster_fallback = not profiles and region.area > 0 and any(
+            region.intersection(box(*tuple(pymupdf.Rect(img["bbox"]) * matrix))).area
+            >= region.area * .5 for img in page.get_image_info()
         )
-        if not spans_full_page and max_w >= second_w * 1.5 and total_items_max_w >= 4:
-            preferred_thick_contour_width = max_w
 
-    # Identify border-frame heavy width (like 2.04 in AutoCAD A4 border frames)
-    border_frame_width: Optional[float] = None
-    if not crop_rect_pt and len(distinct_widths) >= 2:
-        top_w = distinct_widths[-1]
-        border_like = [
-            d
-            for d in stroke_drawings
-            if round(float(d.get("width") or 0.0), 3) == top_w
-            and (d["rect"].width > pw * 0.65 or d["rect"].height > ph * 0.65)
-        ]
-        if len(border_like) >= 3 and preferred_thick_contour_width != top_w:
-            border_frame_width = top_w
-
-    # 3. Extract self-closed curves (circles, quads, closed polylines) & raw line segments
-    self_closed_polys: List[Polygon] = []
-    raw_segments: List[Tuple[Tuple[float, float], Tuple[float, float]]] = []
-    curve_linestrings: List[LineString] = []
-
-    crop_box_geom = box(*crop_rect_pt) if crop_rect_pt else None
-    # Collect heavy frame / title-block lines so we can reject title-block table cells
-    heavy_frame_lines: List[LineString] = []
-    if border_frame_width is not None and not crop_rect_pt:
-        for d in stroke_drawings:
-            w = round(float(d.get("width") or 0.0), 3)
-            if abs(w - border_frame_width) <= 0.05:
-                for it in d["items"]:
-                    if it[0] == "l":
-                        heavy_frame_lines.append(
-                            LineString([(it[1].x, it[1].y), (it[2].x, it[2].y)])
-                        )
-    heavy_frame_union = unary_union(heavy_frame_lines).buffer(1.2) if heavy_frame_lines else None
-
-    for d in stroke_drawings:
-        r = d["rect"]
-        w = round(float(d.get("width") or 0.0), 3)
-
-        # Apply crop filter if user box-selected a region
-        if crop_box_geom is not None:
-            d_box = box(r.x0, r.y0, r.x1, r.y1)
-            if not crop_box_geom.intersects(d_box):
-                continue
+    # Keep small detached views around for checking depth, not as separate plates.
+    min_area = profiles[0][0].area * .04 if profiles else 0
+    small = [entry for entry in profiles if entry[0].area < min_area]
+    profiles = [entry for entry in profiles if entry[0].area >= min_area]
+    front = _orthographic_front(profiles)
+    if front:
+        profiles = [front[0]]
+        small = [(front[1], [])]
+        warnings.append("检测到侧视图与轴测图，仅提取主视图，请核对下料方向")
+    elif len(profiles) > 1:
+        warnings.append("同页有多个轮廓，请排除副视图并逐件核对数量")
+    mm_per_pt, scale_label, needs_calibration = _estimate_scale_mm_per_pt(profiles, words, raw_text)
+    if profiles and sum(len(d["items"]) for d in drawings) > 100 and (needs_calibration or
+            _parse_metadata_from_text_and_filename(raw_text, fname)["defaults"]):
+        ocr = drawing_labels(pdf_path, p_idx, matrix)
+        if ocr:
+            words.extend(ocr)
+            raw_text += "\n" + "\n".join(w[4] for w in ocr)
+            warnings.append("使用了本地 OCR 标注，请核对尺寸、材质、板厚和件数")
+            if needs_calibration:
+                mm_per_pt, scale_label, needs_calibration = _estimate_scale_mm_per_pt(profiles, words, raw_text)
         else:
-            # Skip full-page frames
-            if r.width > pw * 0.78 and r.height > ph * 0.78:
-                continue
-            # Skip small glyph strokes (< 6.5 pt)
-            if max(r.width, r.height) < 6.5:
-                continue
-            if preferred_thick_contour_width is not None:
-                if abs(w - preferred_thick_contour_width) > 0.05:
-                    continue
-            elif border_frame_width is not None and abs(w - border_frame_width) < 0.05:
-                continue
+            warnings.append("未取得 OCR 标注，请核对原图")
 
-        # Skip PDF dashed lines if explicitly marked dashed
-        dashes = str(d.get("dashes") or "").strip()
-        if dashes and dashes != "[] 0":
-            continue
-
-        items = d["items"]
-        if not items:
-            continue
-
-        # Check single-item quad / rect
-        if len(items) == 1 and items[0][0] in ("re", "qu"):
-            op = items[0][0]
-            if op == "re":
-                rr = items[0][1]
-                pts = [(rr.x0, rr.y0), (rr.x1, rr.y0), (rr.x1, rr.y1), (rr.x0, rr.y1)]
-            else:
-                q = items[0][1]
-                pts = [(q.ul.x, q.ul.y), (q.ur.x, q.ur.y), (q.lr.x, q.lr.y), (q.ll.x, q.ll.y)]
-            poly = Polygon(pts)
-            if poly.is_valid and poly.area > 25.0:
-                if crop_box_geom is None or crop_box_geom.contains(poly.centroid):
-                    self_closed_polys.append(poly)
-                    for k in range(len(pts)):
-                        raw_segments.append((pts[k], pts[(k + 1) % len(pts)]))
-            continue
-
-        # Assemble contiguous subpaths within this drawing
-        subpaths: List[List[Tuple[float, float]]] = []
-        cur_pts: List[Tuple[float, float]] = []
-
-        for it in items:
-            op = it[0]
-            if op == "l":
-                p1 = (round(it[1].x, 3), round(it[1].y, 3))
-                p2 = (round(it[2].x, 3), round(it[2].y, 3))
-                if crop_box_geom is not None:
-                    seg_g = LineString([p1, p2])
-                    if not crop_box_geom.Buffer(2.0).contains(seg_g) if hasattr(crop_box_geom, "Buffer") else not crop_box_geom.buffer(2.0).contains(seg_g):
-                        continue
-                if math.hypot(p2[0] - p1[0], p2[1] - p1[1]) < 0.15:
-                    continue
-                if not cur_pts:
-                    cur_pts = [p1, p2]
-                elif math.hypot(cur_pts[-1][0] - p1[0], cur_pts[-1][1] - p1[1]) <= 0.6:
-                    cur_pts.append(p2)
-                else:
-                    subpaths.append(cur_pts)
-                    cur_pts = [p1, p2]
-            elif op == "c":
-                bpts = _sample_cubic_bezier(
-                    (it[1].x, it[1].y),
-                    (it[2].x, it[2].y),
-                    (it[3].x, it[3].y),
-                    (it[4].x, it[4].y),
-                    steps=12,
-                )
-                if crop_box_geom is not None and not crop_box_geom.buffer(2.0).contains(LineString(bpts)):
-                    continue
-                if not cur_pts:
-                    cur_pts = list(bpts)
-                elif math.hypot(cur_pts[-1][0] - bpts[0][0], cur_pts[-1][1] - bpts[0][1]) <= 0.6:
-                    cur_pts.extend(bpts[1:])
-                else:
-                    subpaths.append(cur_pts)
-                    cur_pts = list(bpts)
-            elif op == "re":
-                rr = it[1]
-                pts = [(rr.x0, rr.y0), (rr.x1, rr.y0), (rr.x1, rr.y1), (rr.x0, rr.y1), (rr.x0, rr.y0)]
-                subpaths.append(pts)
-            elif op == "qu":
-                q = it[1]
-                pts = [(q.ul.x, q.ul.y), (q.ur.x, q.ur.y), (q.lr.x, q.lr.y), (q.ll.x, q.ll.y), (q.ul.x, q.ul.y)]
-                subpaths.append(pts)
-
-        if cur_pts:
-            subpaths.append(cur_pts)
-
-        for sp in subpaths:
-            if len(sp) < 2:
-                continue
-            closed = math.hypot(sp[0][0] - sp[-1][0], sp[0][1] - sp[-1][1]) <= 1.2
-            if closed and len(sp) >= 4:
-                poly = Polygon(sp)
-                if not poly.is_valid:
-                    poly = poly.buffer(0)
-                if isinstance(poly, Polygon) and poly.area > 18.0:
-                    minx, miny, maxx, maxy = poly.bounds
-                    if crop_rect_pt or not (maxx - minx > pw * 0.75 and maxy - miny > ph * 0.75):
-                        self_closed_polys.append(poly)
-                curve_linestrings.append(LineString(sp + [sp[0]]))
-            elif len(sp) >= 5:
-                # Multi-point smooth arc/curve (like crescent arcs R351 / R399) -> keep intact!
-                curve_linestrings.append(LineString(sp))
-            else:
-                # Individual straight segments -> subject to dimension-arrow & centerline filtering
-                for k in range(len(sp) - 1):
-                    raw_segments.append((sp[k], sp[k + 1]))
-
-    # 4. Filter out dimension lines (segments touching arrowheads) & dash-dot centerlines
-    centerline_ids = (
-        _find_collinear_dash_dot_segments(raw_segments)
-        if preferred_thick_contour_width is None
-        else set()
-    )
-
-    clean_lines: List[LineString] = list(curve_linestrings)
-    for idx, (p1, p2) in enumerate(raw_segments):
-        if idx in centerline_ids:
-            continue
-        seg = LineString([p1, p2])
-        if preferred_thick_contour_width is None and arrow_union is not None:
-            # Dimension line endpoints touch arrowheads!
-            # Only reject if an endpoint of this straight segment lies inside an arrowhead box
-            if arrow_union.contains(Point(p1)) or arrow_union.contains(Point(p2)):
-                continue
-        clean_lines.append(seg)
-
-    # 5. Polygonize clean lines + combine with self-closed loops
-    all_candidate_polys: List[Polygon] = list(self_closed_polys)
-    if clean_lines:
-        # Snap slightly disconnected endpoints (0.35 pt tolerance) via unary_union
-        merged = unary_union(clean_lines)
-        for p in polygonize(merged):
-            if p.is_valid and p.area > 20.0:
-                all_candidate_polys.append(p)
-
-    # Filter out title-block cells & page-border frames
-    filtered_polys: List[Polygon] = []
-    margin_guard = 16.0
-    for p in all_candidate_polys:
-        minx, miny, maxx, maxy = p.bounds
-        bw, bh = maxx - minx, maxy - miny
-        if not crop_rect_pt:
-            # Reject page frames
-            if bw > pw * 0.72 and bh > ph * 0.72:
-                continue
-            # Reject polygons touching outer page border margin (title block cells!)
-            touches_outer = (
-                minx < margin_guard
-                or miny < margin_guard
-                or maxx > pw - margin_guard
-                or maxy > ph - margin_guard
-            )
-            if touches_outer:
-                continue
-            # Reject title-block cells touching heavy border/divider lines (width 2.04 etc.)
-            if heavy_frame_union is not None and p.boundary.intersects(heavy_frame_union):
-                continue
-            # Also reject title block cells anchored directly against an inner frame border (within 32pt of page edge)
-            if border_frame_width is None:
-                near_edge_count = sum(
-                    [
-                        minx < 32.0,
-                        miny < 32.0,
-                        maxx > pw - 32.0,
-                        maxy > ph - 32.0,
-                    ]
-                )
-                if near_edge_count >= 1 and (bw > pw * 0.35 or bh < 45.0):
-                    continue
-        # Filter tiny noise / text loops (allow small bolt holes down to ~2.2 pt)
-        if min(bw, bh) < 2.2 or p.area < 4.0:
-            continue
-        # Normalize polygon to its filled outer shell so holes are handled cleanly via containment!
-        shell = Polygon(p.exterior)
-        if not shell.is_valid:
-            shell = shell.buffer(0)
-        if isinstance(shell, Polygon) and shell.area > 4.0:
-            filtered_polys.append(shell)
-            # Also preserve any interior rings as candidate holes!
-            for intr in p.interiors:
-                ip = Polygon(intr)
-                if ip.is_valid and ip.area > 4.0:
-                    filtered_polys.append(ip)
-
-    # Deduplicate polygons that represent almost identical filled shells (IoU > 0.90)
-    filtered_polys.sort(key=lambda g: g.area, reverse=True)
-    unique_polys: List[Polygon] = []
-    for p in filtered_polys:
-        is_dup = False
-        for q in unique_polys:
-            if abs(p.area - q.area) / max(p.area, q.area) < 0.08:
-                inter = p.intersection(q).area
-                union_a = p.area + q.area - inter
-                if union_a > 0 and inter / union_a > 0.88:
-                    is_dup = True
-                    break
-        if not is_dup:
-            unique_polys.append(p)
-
-    # Separate top-level outer shells vs inner holes using FILLED shell containment!
-    outer_polys: List[Polygon] = []
-    child_polys_map: Dict[int, List[Polygon]] = {}
-
-    for p in unique_polys:
-        parent_idx: Optional[int] = None
-        best_parent_area = float("inf")
-        for idx, op in enumerate(outer_polys):
-            if op.area > p.area * 1.04 and op.buffer(1.2).contains(p.representative_point()):
-                overlap_ratio = op.buffer(1.2).intersection(p).area / p.area
-                if overlap_ratio > 0.88 and op.area < best_parent_area:
-                    best_parent_area = op.area
-                    parent_idx = idx
-        if parent_idx is not None:
-            child_polys_map.setdefault(parent_idx, []).append(p)
-        else:
-            outer_polys.append(p)
-
-    # Merge adjacent touching outer polygons ONLY if neither is inside the other and they share a seam > 8 pt
-    if len(outer_polys) >= 2:
-        merged_groups: List[Tuple[int, Polygon]] = []
-        used = [False] * len(outer_polys)
-        for i in range(len(outer_polys)):
-            if used[i]:
-                continue
-            cur = outer_polys[i]
-            used[i] = True
-            changed = True
-            while changed:
-                changed = False
-                for j in range(len(outer_polys)):
-                    if used[j]:
-                        continue
-                    other = outer_polys[j]
-                    # Never merge if one lies inside the other!
-                    if cur.buffer(1.0).contains(other.representative_point()) or other.buffer(1.0).contains(cur.representative_point()):
-                        continue
-                    shared = cur.boundary.buffer(0.6).intersection(other.boundary.buffer(0.6))
-                    if shared.area > 8.0:
-                        u = unary_union([cur.buffer(0.25), other.buffer(0.25)]).buffer(-0.25)
-                        if isinstance(u, Polygon):
-                            cur = Polygon(u.exterior)
-                            used[j] = True
-                            child_polys_map.setdefault(i, []).extend(child_polys_map.get(j, []))
-                            changed = True
-            merged_groups.append((i, cur))
-        new_outers: List[Polygon] = []
-        new_children: Dict[int, List[Polygon]] = {}
-        for new_idx, (old_idx, poly) in enumerate(merged_groups):
-            new_outers.append(poly)
-            kids = []
-            for ch in child_polys_map.get(old_idx, []):
-                if ch.area < poly.area * 0.92 and poly.buffer(1.2).contains(ch.representative_point()):
-                    kids.append(ch)
-            new_children[new_idx] = kids
-        outer_polys = new_outers
-        child_polys_map = new_children
-
-    # Filter out tiny orphan artifacts when large real parts exist
-    if outer_polys:
-        max_area = max(p.area for p in outer_polys)
-        keep_indices = [
-            i
-            for i, p in enumerate(outer_polys)
-            if p.area >= max_area * 0.04 and p.area >= 120.0
-        ]
-        outer_polys = [outer_polys[i] for i in keep_indices]
-        child_polys_map = {
-            new_i: child_polys_map.get(old_i, []) for new_i, old_i in enumerate(keep_indices)
-        }
-
-    # Estimate mm/pt scale
-    mm_per_pt, scale_label = _estimate_scale_mm_per_pt(
-        outer_polys, meta["dim_numbers"], pw, ph, fname
-    )
+    meta = _parse_metadata_from_text_and_filename(raw_text, fname)
+    if len(profiles) == 1 and not needs_calibration and "板厚" in meta["defaults"]:
+        depth = _side_thickness(profiles[0][0], small, words, mm_per_pt)
+        if depth:
+            meta["thickness"] = depth
+            meta["defaults"].remove("板厚")
+            warnings.append(f"按侧视图推算厚度 {depth:g} mm，请核对")
+    if re.search(r"\bM\s*\d+\s*[-×x]", raw_text, re.I):
+        warnings.append("含螺纹标注，图示孔径与加工底孔可能不同")
+    quantities = _local_quantities(profiles, words)
+    if quantities:
+        meta["defaults"] = [d for d in meta["defaults"] if not d.startswith("数量")]
+    warnings.extend(_default_warning(meta["defaults"]))
 
     parts: List[Dict[str, Any]] = []
-    for idx, op in enumerate(outer_polys):
+    for idx, (op, raw_kids) in enumerate(profiles):
         minx, miny, maxx, maxy = op.bounds
-        # PDF coordinates are Y-down (0 at top); convert to CAD Y-up local mm coordinates (min_x=0, min_y=0)!
+        part_scale = mm_per_pt
+        part_label = scale_label
+        calibrate = needs_calibration
+        if len(profiles) > 1:
+            # Separate views on one sheet may have different drawing scales.
+            local_scale, local_label, uncertain = _estimate_scale_mm_per_pt([(op, raw_kids)], words, raw_text)
+            if not uncertain and (needs_calibration or abs(local_scale / mm_per_pt - 1) > .008):
+                part_scale, part_label, calibrate = local_scale, local_label, False
+            elif uncertain:
+                calibrate = True
+
         def to_cad_mm(x_pt: float, y_pt: float) -> Tuple[float, float]:
-            x_mm = (x_pt - minx) * mm_per_pt
-            y_mm = (maxy - y_pt) * mm_per_pt
-            return (x_mm, y_mm)
+            return (x_pt - minx) * part_scale, (maxy - y_pt) * part_scale
 
-        outer_cad_coords = [to_cad_mm(x, y) for x, y in list(op.exterior.coords)]
-        outer_pts = _simplify_ring_coords(outer_cad_coords, tol=0.12)
-        if len(outer_pts) < 3:
-            continue
-
-        # Process holes inside this outer polygon
-        raw_kids = child_polys_map.get(idx, [])
-        # Keep maximal holes (don't keep sub-islands inside a hole unless needed; deduplicate)
-        raw_kids.sort(key=lambda g: g.area, reverse=True)
-        accepted_hole_geoms: List[Polygon] = []
+        outer_cad_coords = [to_cad_mm(x, y) for x, y in op.exterior.coords]
+        tolerance = min(0.05, part_scale * .04)
+        outer_pts = _simplify_ring_coords(outer_cad_coords, tol=tolerance)
+        circular_outer = _diameter_scale([(op, raw_kids)], words)
+        if circular_outer:
+            _, diameter = circular_outer
+            outer_pts = _make_circle_points(diameter / 2, diameter / 2, diameter, n=1024)
         holes_out: List[Dict[str, Any]] = []
-
-        # Also include any interior rings already present on op
-        for interior in op.interiors:
-            ip = Polygon(interior)
-            if ip.area > 8.0:
-                raw_kids.append(ip)
-
         for hk in raw_kids:
-            if hk.area < 6.0 or hk.area > op.area * 0.92:
-                continue
-            # Skip if already covered by a larger hole
-            if any(ah.buffer(0.8).contains(hk.representative_point()) for ah in accepted_hole_geoms):
-                continue
-            accepted_hole_geoms.append(hk)
-
             hk_cad_coords = [to_cad_mm(x, y) for x, y in list(hk.exterior.coords)]
             hk_cad_poly = Polygon(hk_cad_coords)
             circ = _detect_circle(hk_cad_poly)
@@ -806,7 +603,7 @@ def extract_parts_from_pdf(
                     }
                 )
             else:
-                h_pts = _simplify_ring_coords(hk_cad_coords, tol=0.12)
+                h_pts = _simplify_ring_coords(hk_cad_coords, tol=tolerance)
                 if len(h_pts) >= 3:
                     holes_out.append(
                         {
@@ -816,10 +613,10 @@ def extract_parts_from_pdf(
                         }
                     )
 
-        metrics = compute_part_metrics(outer_pts, holes_out, meta["thickness"])
+        metrics = compute_part_metrics(outer_pts, holes_out, meta["thickness"], bool(circular_outer))
         pname = (
             meta["base_name"]
-            if len(outer_polys) == 1
+            if len(profiles) == 1
             else f"{meta['base_name']}-零件{idx + 1}"
         )
 
@@ -829,8 +626,11 @@ def extract_parts_from_pdf(
                 "name": pname,
                 "material": meta["material"],
                 "thickness": meta["thickness"],
-                "quantity": meta["quantity"],
+                "quantity": quantities.get(idx, meta["quantity"]),
                 "status": "pending",
+                "needs_calibration": calibrate,
+                "circular_outer": bool(circular_outer),
+                "review_reasons": list(warnings),
                 "include_in_nesting": True,
                 "pdf_bbox": [
                     round(minx / pw, 4),
@@ -840,12 +640,15 @@ def extract_parts_from_pdf(
                 ],
                 "outer": outer_pts,
                 "holes": holes_out,
-                "scale_label": scale_label,
+                "scale_label": part_label,
                 **metrics,
             }
         )
 
-    doc.close()
+    if len({p["scale_label"] for p in parts}) > 1:
+        scale_label = "多种比例，请逐件核对"
+    elif parts:
+        scale_label = parts[0]["scale_label"]
     return {
         "filename": fname,
         "page_count": page_count,
@@ -853,6 +656,7 @@ def extract_parts_from_pdf(
         "page_width_pt": round(pw, 2),
         "page_height_pt": round(ph, 2),
         "detected_scale_label": scale_label,
+        "raster_fallback": raster_fallback,
         "parts": parts,
     }
 

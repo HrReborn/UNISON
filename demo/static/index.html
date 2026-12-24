@@ -158,13 +158,14 @@
           <button class="btn btn-sm btn-block btn-secondary" id="btnToggleBoxExtract">
             ✂️ 在左图框选区域提取零件
           </button>
+          <div class="review-note" id="previewOnlyNote" hidden>DWG 缩略图仅供预览。请配置转换器后重新导入，或提供 DXF 文件。</div>
         </div>
 
         <div class="part-list" id="partListContainer"></div>
 
         <div class="sidebar-footer">
           <button class="btn btn-primary-red btn-block" id="btnConfirmAllAndNest">
-            全部确认并进入自动排版 →
+            确认勾选件并自动排版 →
           </button>
         </div>
       </aside>
@@ -216,6 +217,7 @@
           <span class="status-pill pending" id="curPartStatusPill">待确认</span>
         </div>
 
+        <div class="review-note" id="partReviewNote" role="status" hidden></div>
         <div class="inspector-scroll" id="partInspectorBody">
           <div class="form-section">
             <div class="section-title">1. 基础工艺参数</div>
@@ -318,7 +320,7 @@
 
         <div class="inspector-footer">
           <button class="btn btn-outline" id="btnIgnorePart">忽略此项</button>
-          <button class="btn btn-primary-red flex-1" id="btnConfirmCurPart">✓ 确认零件 (下一张)</button>
+          <button class="btn btn-primary-red flex-1" id="btnConfirmCurPart">✓ 确认零件并继续</button>
         </div>
       </aside>
     </div>
