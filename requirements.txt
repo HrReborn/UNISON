@@ -1,0 +1,13 @@
+# Core Web & CAD Geometry Engine (Cross-platform: Windows / macOS / Linux, Python 3.10+)
+fastapi>=0.115.0
+uvicorn>=0.30.0
+python-multipart>=0.0.9
+pymupdf>=1.24.0
+shapely>=2.0.0
+ezdxf>=1.3.0
+pillow>=10.0.0
+numpy>=1.26.0
+
+# Windows Native Desktop Shell & EXE Packaging (Auto-installed on Windows)
+pywebview>=5.0; sys_platform == "win32"
+pyinstaller>=6.0; sys_platform == "win32"

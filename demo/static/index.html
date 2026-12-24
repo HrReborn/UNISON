@@ -1,0 +1,520 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>智能识图与自动排版工作台 (Demo)</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <!-- Top Header Bar (styled after reference video) -->
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-logo">CAD</span>
+      <span class="brand-title">智能识图 · 零件确认 · 自动套料工作台</span>
+      <span class="brand-tag">快速验证 Demo</span>
+    </div>
+
+    <nav class="step-tabs">
+      <button class="step-tab active" data-step="1" id="tabStep1">
+        <span class="step-num">1</span>
+        <span>PDF 图纸导入</span>
+      </button>
+      <span class="step-arrow">→</span>
+      <button class="step-tab" data-step="2" id="tabStep2" disabled>
+        <span class="step-num">2</span>
+        <span>CAD 单个零件提取与人工确认</span>
+        <span class="tab-badge" id="badgeConfirmCount">0/0</span>
+      </button>
+      <span class="step-arrow">→</span>
+      <button class="step-tab" data-step="3" id="tabStep3" disabled>
+        <span class="step-num">3</span>
+        <span>自动排版与人工修正</span>
+        <span class="tab-badge" id="badgeNestSummary">未排版</span>
+      </button>
+    </nav>
+
+    <div class="topbar-actions">
+      <span class="current-file-pill" id="currentFilePill" hidden></span>
+    </div>
+  </header>
+
+  <!-- Toast notification -->
+  <div id="toastContainer" class="toast-container"></div>
+
+  <!-- ==================== STEP 1: SINGLE PDF IMPORT ==================== -->
+  <main class="view-panel active" id="viewStep1">
+    <div class="import-container">
+      <div class="import-card">
+        <h2>新建出图与套料验证任务（单 PDF 导入）</h2>
+        <p class="subtitle">导入客户 PDF 矢量图纸 → 自动提取 CAD 单个零件轮廓与内孔 → 双屏人工核对修正 → 自动钢板排版与人工拖拽微调</p>
+
+        <div class="dropzone" id="pdfDropzone">
+          <input type="file" id="pdfFileInput" accept=".pdf,application/pdf" hidden />
+          <div class="dropzone-icon">📄</div>
+          <div class="dropzone-title">拖入单个 PDF 图纸，或 <span class="link-accent">点击选择文件</span></div>
+          <div class="dropzone-hint">支持 CAD 导出的矢量 PDF 单件图、多零件割板图、多视图工程图</div>
+        </div>
+
+        <div class="sample-section">
+          <div class="sample-header">
+            <span class="sample-title">📂 本地《图纸》目录样本 — 一键载入验证</span>
+            <span class="sample-note">点击任意图纸直接开始提取 CAD 单个零件图</span>
+          </div>
+          <div class="sample-grid" id="sampleListGrid">
+            <div class="loading-placeholder">正在读取样本列表...</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <!-- ==================== STEP 2: DUAL-SCREEN CAD PART CONFIRM & MANUAL EDIT ==================== -->
+  <main class="view-panel" id="viewStep2">
+    <div class="workbench-3col">
+      <!-- Left Sidebar: Extracted Parts List -->
+      <aside class="sidebar-left">
+        <div class="panel-header">
+          <div>
+            <h3>识别零件列表</h3>
+            <span class="sub-caption" id="scaleInfoText">识别比例: --</span>
+          </div>
+          <button class="btn btn-xs btn-outline" id="btnNewParamPart" title="手动添加标准矩形或圆环零件">+ 新建</button>
+        </div>
+
+        <div class="left-tool-tip">
+          <button class="btn btn-sm btn-block btn-secondary" id="btnToggleBoxExtract">
+            ✂️ 在左图框选区域提取零件
+          </button>
+        </div>
+
+        <div class="part-list" id="partListContainer"></div>
+
+        <div class="sidebar-footer">
+          <button class="btn btn-primary-red btn-block" id="btnConfirmAllAndNest">
+            全部确认并进入自动排版 →
+          </button>
+        </div>
+      </aside>
+
+      <!-- Center Dual-Screen: Left Original PDF | Right CAD Single Part -->
+      <section class="dual-viewer">
+        <!-- Left Screen: Original PDF -->
+        <div class="viewer-pane pdf-pane">
+          <div class="pane-toolbar">
+            <span class="pane-badge pdf-badge">PDF 原始图纸</span>
+            <div class="toolbar-btns">
+              <button class="tool-btn" id="btnPdfRotate" title="图纸顺时针旋转90°并重新对齐">↻ 旋转90°</button>
+              <button class="tool-btn" id="btnPdfFit" title="适应窗口">适应</button>
+              <button class="tool-btn" id="btnPdfZoomIn" title="放大">＋</button>
+              <button class="tool-btn" id="btnPdfZoomOut" title="缩小">－</button>
+            </div>
+          </div>
+          <div class="canvas-wrap" id="pdfCanvasWrap">
+            <canvas id="pdfCanvas"></canvas>
+            <div class="crop-hint-banner" id="cropHintBanner" hidden>
+              正在框选提取模式：请在图纸上按住鼠标左键拖拽框选单个零件视图（按 ESC 取消）
+            </div>
+          </div>
+        </div>
+
+        <!-- Right Screen: Single-Part CAD View -->
+        <div class="viewer-pane cad-pane">
+          <div class="pane-toolbar dark">
+            <span class="pane-badge cad-badge">CAD 单个零件图 (mm)</span>
+            <div class="toolbar-btns">
+              <label class="chk-inline"><input type="checkbox" id="chkShowCadDims" checked /> 尺寸标注</label>
+              <button class="tool-btn dark" id="btnPartRot90" title="将CAD零件逆时针旋转90°">↻ 旋转90°</button>
+              <button class="tool-btn dark" id="btnPartFlipH" title="水平镜像翻转">⇄ 镜像</button>
+              <button class="tool-btn dark" id="btnAddCircleHole" title="手动添加圆孔">＋圆孔</button>
+              <button class="tool-btn dark danger" id="btnDeleteSelectedHole" title="删除在画布中点击选中的内孔" disabled>🗑 删内孔</button>
+              <button class="tool-btn dark" id="btnCadFit">适应</button>
+              <button class="tool-btn dark accent" id="btnExportPartDxf" title="导出1:1单件DXF文件">📥 导出DXF</button>
+            </div>
+          </div>
+          <div class="canvas-wrap dark-bg" id="cadCanvasWrap">
+            <canvas id="cadCanvas"></canvas>
+            <div class="cad-hud" id="cadHudInfo">--</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right Sidebar: Manual Attribute & Geometry Calibration + Confirm -->
+      <aside class="sidebar-right">
+        <div class="panel-header">
+          <h3>人工核对与参数修正</h3>
+          <span class="status-pill pending" id="curPartStatusPill">待确认</span>
+        </div>
+
+        <div class="inspector-scroll" id="partInspectorBody">
+          <!-- Basic Process Attributes -->
+          <div class="form-section">
+            <div class="section-title">1. 基础工艺参数</div>
+            <div class="form-row">
+              <label>零件名称</label>
+              <input type="text" id="inpPartName" />
+            </div>
+            <div class="form-grid-2">
+              <div class="form-row">
+                <label>材质</label>
+                <input type="text" id="inpPartMaterial" list="materialPresets" />
+                <datalist id="materialPresets">
+                  <option value="Q235B"></option>
+                  <option value="Q345R"></option>
+                  <option value="Q355B"></option>
+                  <option value="Q355D"></option>
+                  <option value="Q355NB"></option>
+                  <option value="304"></option>
+                  <option value="45#"></option>
+                </datalist>
+              </div>
+              <div class="form-row">
+                <label>板厚 (mm)</label>
+                <input type="number" id="inpPartThickness" step="0.5" min="0.5" />
+              </div>
+            </div>
+            <div class="form-grid-2">
+              <div class="form-row">
+                <label>排版数量 (件)</label>
+                <input type="number" id="inpPartQty" step="1" min="1" max="5000" />
+              </div>
+              <div class="form-row chk-align">
+                <label class="chk-label">
+                  <input type="checkbox" id="chkIncludeNesting" checked />
+                  列入自动排版
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <!-- Dimension / Scale Calibration -->
+          <div class="form-section">
+            <div class="section-title">
+              <span>2. 外形尺寸校准 (人工修正)</span>
+              <label class="chk-mini"><input type="checkbox" id="chkLockAspect" checked /> 等比</label>
+            </div>
+            <div class="form-grid-2">
+              <div class="form-row">
+                <label>宽度 X (mm)</label>
+                <input type="number" id="inpCalibW" step="0.1" min="1" />
+              </div>
+              <div class="form-row">
+                <label>高度 Y (mm)</label>
+                <input type="number" id="inpCalibH" step="0.1" min="1" />
+              </div>
+            </div>
+            <div class="quick-scale-bar">
+              <span>快捷比例:</span>
+              <button class="chip-btn" data-mult="0.5">×0.5</button>
+              <button class="chip-btn" data-mult="0.96937">去打印缩放</button>
+              <button class="chip-btn" data-mult="2">×2</button>
+              <button class="chip-btn" data-mult="2.5">×2.5</button>
+              <button class="chip-btn" data-mult="3">×3</button>
+            </div>
+            <button class="btn btn-sm btn-outline btn-block" id="btnApplySizeCalib">
+              应用外形尺寸校准（同步缩放内孔）
+            </button>
+          </div>
+
+          <!-- Inner Holes List & Manual Hole Correction -->
+          <div class="form-section">
+            <div class="section-title">
+              <span>3. 内孔核对 (<span id="holeCountLabel">0</span> 个)</span>
+              <button class="btn-link" id="btnAddHoleInline">＋添加圆孔</button>
+            </div>
+            <div class="hole-list" id="holeListContainer"></div>
+          </div>
+
+          <!-- Calculated Geometry Summary -->
+          <div class="form-section metrics-card">
+            <div class="section-title">4. 几何与重量核算</div>
+            <div class="metric-grid">
+              <div class="metric-item">
+                <span class="m-label">外形包络</span>
+                <span class="m-val" id="mBbox">--</span>
+              </div>
+              <div class="metric-item">
+                <span class="m-label">单件净面积</span>
+                <span class="m-val" id="mArea">--</span>
+              </div>
+              <div class="metric-item">
+                <span class="m-label">切割周长</span>
+                <span class="m-val" id="mCutLen">--</span>
+              </div>
+              <div class="metric-item">
+                <span class="m-label">单件理论重</span>
+                <span class="m-val highlight" id="mWeight">--</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="inspector-footer">
+          <button class="btn btn-outline" id="btnIgnorePart" title="非切割零件或多余视图可设为忽略">忽略此项</button>
+          <button class="btn btn-primary-red flex-1" id="btnConfirmCurPart">✓ 确认零件 (下一张)</button>
+        </div>
+      </aside>
+    </div>
+  </main>
+
+  <!-- ==================== STEP 3: AUTO-NESTING & MANUAL ADJUSTMENT ==================== -->
+  <main class="view-panel" id="viewStep3">
+    <div class="workbench-3col nesting-layout">
+      <!-- Left Sidebar: Sheet Parameters & Multi-Sheet Switcher -->
+      <aside class="sidebar-left">
+        <div class="panel-header">
+          <h3>钢板参数与板材列表</h3>
+        </div>
+
+        <div class="inspector-scroll">
+          <div class="form-section">
+            <div class="section-title">钢板规格与工艺间隙</div>
+            <div class="form-row">
+              <label>常用板幅预设</label>
+              <select id="selSheetPreset">
+                <option value="6000x1500" selected>1500 × 6000 mm (标准板)</option>
+                <option value="6000x2000">2000 × 6000 mm (宽幅板)</option>
+                <option value="3000x1500">1500 × 3000 mm (中小板)</option>
+                <option value="2500x1250">1250 × 2500 mm (薄板)</option>
+                <option value="custom">自定义规格...</option>
+              </select>
+            </div>
+            <div class="form-grid-2">
+              <div class="form-row">
+                <label>板长 X (mm)</label>
+                <input type="number" id="inpSheetW" value="6000" step="100" min="200" />
+              </div>
+              <div class="form-row">
+                <label>板宽 Y (mm)</label>
+                <input type="number" id="inpSheetH" value="1500" step="100" min="200" />
+              </div>
+            </div>
+            <div class="form-grid-2">
+              <div class="form-row">
+                <label>留边距离 (mm)</label>
+                <input type="number" id="inpSheetMargin" value="10" step="1" min="0" />
+              </div>
+              <div class="form-row">
+                <label>零件间距 (mm)</label>
+                <input type="number" id="inpPartSpacing" value="5" step="1" min="0" />
+              </div>
+            </div>
+            <div class="form-row">
+              <label>允许旋转角度</label>
+              <select id="selRotStep">
+                <option value="90" selected>90° 四向旋转 (0°/90°/180°/270°)</option>
+                <option value="180">180° 双向对插 (0°/180°)</option>
+                <option value="45">45° 八向紧凑旋转</option>
+                <option value="0">禁止旋转 (保持 0°)</option>
+              </select>
+            </div>
+            <button class="btn btn-primary-red btn-block" id="btnRunAutoNest">
+              ⚡ 重新自动排版
+            </button>
+          </div>
+
+          <!-- Material/Thickness Group Selector -->
+          <div class="form-section">
+            <div class="section-title">材质/板厚分组</div>
+            <div class="group-tabs" id="nestGroupTabs"></div>
+          </div>
+
+          <!-- Sheets List -->
+          <div class="form-section">
+            <div class="section-title">
+              <span>排料钢板列表</span>
+              <button class="btn-link" id="btnAddEmptySheet">＋新增空板</button>
+            </div>
+            <div class="sheet-list" id="nestSheetList"></div>
+          </div>
+
+          <!-- Manual Part Palette to insert onto active sheet -->
+          <div class="form-section">
+            <div class="section-title">手动补放零件到当前板</div>
+            <div class="palette-list" id="nestPartPalette"></div>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Center Interactive Nesting Canvas -->
+      <section class="nesting-center">
+        <div class="pane-toolbar dark">
+          <div class="toolbar-left-group">
+            <span class="pane-badge cad-badge" id="nestCanvasTitle">钢板 #1</span>
+            <span class="collision-badge ok" id="collisionStatusBadge">✓ 间距合规 · 无碰撞</span>
+          </div>
+          <div class="toolbar-btns">
+            <button class="tool-btn dark" id="btnNestUndo" title="撤销上一步人工调整 (Ctrl+Z)" disabled>↶ 撤销</button>
+            <button class="tool-btn dark" id="btnNestRotLeft90" title="选中零件逆时针转90°">↺ -90°</button>
+            <button class="tool-btn dark" id="btnNestRotRight90" title="选中零件顺时针转90°">↻ +90°</button>
+            <button class="tool-btn dark" id="btnNestRot15" title="微调旋转 +15°">↻ +15°</button>
+            <button class="tool-btn dark accent" id="btnNestSnapBL" title="保持无碰撞前提下向左、向下紧凑贴合">🧲 紧凑贴合</button>
+            <button class="tool-btn dark" id="btnNestDuplicate" title="复制选中零件">📋 复制</button>
+            <button class="tool-btn dark danger" id="btnNestDeletePl" title="从当前钢板移除选中零件 (Delete)">🗑 删除</button>
+            <button class="tool-btn dark" id="btnNestFit">适应整板</button>
+          </div>
+        </div>
+
+        <div class="canvas-wrap dark-bg" id="nestCanvasWrap">
+          <canvas id="nestCanvas"></canvas>
+          <div class="cad-hud" id="nestHudInfo">提示：鼠标左键点选拖拽零件移动，拖动零件上方圆柄任意角度旋转，滚轮缩放，右键/空白处拖拽平移画布</div>
+        </div>
+      </section>
+
+      <!-- Right Sidebar: Selected Placement Fine-Tune & Nesting Data Export -->
+      <aside class="sidebar-right">
+        <div class="panel-header">
+          <h3>排版数据与人工微调</h3>
+        </div>
+
+        <div class="inspector-scroll">
+          <!-- Selected Placement Precise Coordinate Editor -->
+          <div class="form-section">
+            <div class="section-title">当前选中零件微调</div>
+            <div id="selectedPlacementEmpty" class="empty-hint">在画布中点击任意零件可精确修改坐标与角度，或直接鼠标拖拽移动/旋转</div>
+            <div id="selectedPlacementForm" hidden>
+              <div class="sel-part-title" id="selPlPartName">--</div>
+              <div class="form-grid-3">
+                <div class="form-row">
+                  <label>中心 X (mm)</label>
+                  <input type="number" id="inpPlX" step="1" />
+                </div>
+                <div class="form-row">
+                  <label>中心 Y (mm)</label>
+                  <input type="number" id="inpPlY" step="1" />
+                </div>
+                <div class="form-row">
+                  <label>角度 (°)</label>
+                  <input type="number" id="inpPlAngle" step="5" />
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Sheet & Batch Utilization KPIs -->
+          <div class="form-section metrics-card">
+            <div class="section-title">当前板 / 整批汇总数据</div>
+            <div class="util-bar-wrap">
+              <div class="util-bar-head">
+                <span>当前钢板利用率</span>
+                <strong id="kpiCurSheetUtil">0.0%</strong>
+              </div>
+              <div class="util-progress"><div class="util-fill" id="kpiCurSheetBar" style="width:0%"></div></div>
+            </div>
+
+            <div class="metric-grid">
+              <div class="metric-item">
+                <span class="m-label">整批平均利用率</span>
+                <span class="m-val highlight" id="kpiTotalUtil">--</span>
+              </div>
+              <div class="metric-item">
+                <span class="m-label">使用钢板张数</span>
+                <span class="m-val" id="kpiSheetCount">--</span>
+              </div>
+              <div class="metric-item">
+                <span class="m-label">已排零件总数</span>
+                <span class="m-val" id="kpiPlacedCount">--</span>
+              </div>
+              <div class="metric-item">
+                <span class="m-label">零件总净重</span>
+                <span class="m-val" id="kpiNetWeight">--</span>
+              </div>
+              <div class="metric-item">
+                <span class="m-label">钢板总耗材重</span>
+                <span class="m-val" id="kpiGrossWeight">--</span>
+              </div>
+              <div class="metric-item">
+                <span class="m-label">余料/废料重</span>
+                <span class="m-val" id="kpiScrapWeight">--</span>
+              </div>
+              <div class="metric-item">
+                <span class="m-label">切割总周长</span>
+                <span class="m-val" id="kpiCutMeters">--</span>
+              </div>
+              <div class="metric-item">
+                <span class="m-label">总穿孔次数</span>
+                <span class="m-val" id="kpiPierceCount">--</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Parts Breakdown on Active Group -->
+          <div class="form-section">
+            <div class="section-title">已排数量核对明细</div>
+            <div class="qty-check-list" id="nestQtyCheckList"></div>
+          </div>
+        </div>
+
+        <div class="inspector-footer col">
+          <button class="btn btn-primary-red btn-block" id="btnExportSheetDxf">
+            📥 导出整板排版 DXF (含人工修正)
+          </button>
+          <button class="btn btn-outline btn-block" id="btnExportCsv">
+            📊 导出排版数据表格 (Excel CSV)
+          </button>
+        </div>
+      </aside>
+    </div>
+  </main>
+
+  <!-- Modal: Add Circle Hole / New Parametric Part -->
+  <div class="modal-backdrop" id="modalBackdrop" hidden>
+    <div class="modal-card" id="modalHoleCard" hidden>
+      <h3>手动添加 / 编辑内孔</h3>
+      <div class="form-grid-3">
+        <div class="form-row">
+          <label>圆心 X (mm)</label>
+          <input type="number" id="modalHoleX" step="0.5" />
+        </div>
+        <div class="form-row">
+          <label>圆心 Y (mm)</label>
+          <input type="number" id="modalHoleY" step="0.5" />
+        </div>
+        <div class="form-row">
+          <label>孔径 Ø (mm)</label>
+          <input type="number" id="modalHoleD" step="0.5" min="1" value="20" />
+        </div>
+      </div>
+      <div class="modal-actions">
+        <button class="btn btn-outline" id="btnCancelModal">取消</button>
+        <button class="btn btn-primary-red" id="btnSaveHoleModal">确定保存</button>
+      </div>
+    </div>
+
+    <div class="modal-card" id="modalParamPartCard" hidden>
+      <h3>手动新建参数化零件</h3>
+      <div class="form-row">
+        <label>形状类型</label>
+        <select id="paramShapeType">
+          <option value="rect">标准矩形割板 (可带中心圆孔)</option>
+          <option value="ring">法兰 / 圆环件 (外径 + 内径)</option>
+        </select>
+      </div>
+      <div class="form-row">
+        <label>零件名称</label>
+        <input type="text" id="paramPartName" value="手动补充零件" />
+      </div>
+      <div class="form-grid-3">
+        <div class="form-row">
+          <label id="lblParamDim1">宽度 X (mm)</label>
+          <input type="number" id="paramDim1" value="200" min="5" />
+        </div>
+        <div class="form-row">
+          <label id="lblParamDim2">高度 Y (mm)</label>
+          <input type="number" id="paramDim2" value="300" min="5" />
+        </div>
+        <div class="form-row">
+          <label>中心孔 Ø (0为无)</label>
+          <input type="number" id="paramHoleD" value="0" min="0" />
+        </div>
+      </div>
+      <div class="modal-actions">
+        <button class="btn btn-outline" id="btnCancelParamModal">取消</button>
+        <button class="btn btn-primary-red" id="btnCreateParamPart">创建零件</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

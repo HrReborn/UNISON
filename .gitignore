@@ -1,0 +1,33 @@
+# Virtual environments
+.venv/
+venv/
+ENV/
+env/
+
+# Python cache & bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# PyInstaller build artifacts & local machine shortcuts
+build/
+dist/
+*.spec
+*.lnk
+
+# OS & Editor local files
+.DS_Store
+Thumbs.db
+Desktop.ini
+.idea/
+.vscode/settings.json
+*.log
+
+# Temporary runtime uploads/exports
+tmp/
+temp/
+*.tmp
